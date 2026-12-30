@@ -10,6 +10,10 @@ web:
   pin: ${BRG_PIN}  # optional, empty = no auth
   # session_secret: auto-generated if not set
 
+homeassistant:
+  # Dedicated bearer credential for /api/v1/admin/ only (never a child PIN/token).
+  admin_token: ${BRG_HA_ADMIN_TOKEN}
+
 telegram:
   bot_token: ${BRG_BOT_TOKEN}
   admin_chat_id: ${BRG_ADMIN_CHAT_ID}

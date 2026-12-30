@@ -70,6 +70,23 @@ class WebConfig:
 
 
 @dataclass
+class HomeAssistantConfig:
+    """Dedicated credential for the Home Assistant admin API.
+
+    An explicit YAML value wins over BRG_HA_ADMIN_TOKEN.  The token is never
+    logged or returned by the admin API.
+    """
+    admin_token: str = field(default="", repr=False)
+
+    def __post_init__(self):
+        if self.admin_token is None:
+            self.admin_token = ""
+        self.admin_token = str(self.admin_token)
+        if not self.admin_token:
+            self.admin_token = os.environ.get("BRG_HA_ADMIN_TOKEN", "")
+
+
+@dataclass
 class TelegramConfig:
     """Telegram bot configuration."""
     bot_token: str = ""
@@ -131,6 +148,7 @@ class Config:
     """Main configuration container."""
     app: AppConfig = field(default_factory=AppConfig)
     web: WebConfig = field(default_factory=WebConfig)
+    homeassistant: HomeAssistantConfig = field(default_factory=HomeAssistantConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     youtube: YouTubeConfig = field(default_factory=YouTubeConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
@@ -150,6 +168,7 @@ class Config:
         # Construct Config from expanded data
         app_data = expanded_config.get("app", {})
         web_data = expanded_config.get("web", {})
+        homeassistant_data = expanded_config.get("homeassistant") or {}
         telegram_data = expanded_config.get("telegram", {})
         youtube_data = expanded_config.get("youtube", {})
         database_data = expanded_config.get("database", {})
@@ -159,6 +178,7 @@ class Config:
         return cls(
             app=AppConfig(**app_data),
             web=WebConfig(**web_data),
+            homeassistant=HomeAssistantConfig(**homeassistant_data),
             telegram=TelegramConfig(**telegram_data),
             youtube=YouTubeConfig(**youtube_data),
             database=DatabaseConfig(**database_data),
@@ -183,6 +203,9 @@ class Config:
                 session_secret=os.environ.get("BRG_SESSION_SECRET", ""),
                 base_url=os.environ.get("BRG_BASE_URL", ""),
                 tv_apk=os.environ.get("BRG_TV_APK", ""),
+            ),
+            homeassistant=HomeAssistantConfig(
+                admin_token=os.environ.get("BRG_HA_ADMIN_TOKEN", ""),
             ),
             telegram=TelegramConfig(
                 bot_token=os.environ.get("BRG_BOT_TOKEN", ""),
