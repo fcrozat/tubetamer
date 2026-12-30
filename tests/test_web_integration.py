@@ -526,6 +526,32 @@ class TestSearchFlow:
         c.get("/search?q=cats")
         app.state.extractor.search.assert_called_once()
 
+    def test_searchmode_off_hides_search_and_blocks_web_routes(self, auth_client, store):
+        search_resp = auth_client.get("/search?q=test")
+        csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', search_resp.text).group(1)
+        cs = ChildStore(store, "default")
+        cs.set_setting("search_disabled", "true")
+        auth_client.app.state.extractor.reset_mock()
+
+        home = auth_client.get("/")
+        assert home.status_code == 200
+        assert 'action="/search"' not in home.text
+        assert "Search for something to watch!" not in home.text
+
+        resp = auth_client.get("/search?q=cats", follow_redirects=False)
+        assert resp.status_code in (302, 303)
+        assert resp.headers.get("location") == "/"
+        resp = auth_client.post(
+            "/request",
+            data={"video_id": "dQw4w9WgXcQ", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert resp.status_code in (302, 303)
+        assert resp.headers.get("location") == "/"
+        auth_client.app.state.extractor.search.assert_not_called()
+        auth_client.app.state.extractor.extract_metadata.assert_not_called()
+        assert cs.get_video("dQw4w9WgXcQ") is None
+
 
 # ---------------------------------------------------------------------------
 # Video request flow

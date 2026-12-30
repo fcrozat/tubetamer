@@ -72,6 +72,15 @@ class TestSearch:
                           headers=_auth(_token(client))).json()
         assert body == {"videos": [], "error": "fetch_failed"}
 
+    def test_searchmode_off_rejects_without_calling_youtube(self, client, store):
+        ChildStore(store, "default").set_setting("search_disabled", "true")
+        token = _token(client)
+        resp = client.get("/api/v1/search?q=cats", headers=_auth(token))
+        assert resp.status_code == 403
+        assert resp.json() == {"error": "search_disabled"}
+        _ex(client).search.assert_not_called()
+        _ex(client).extract_metadata.assert_not_called()
+
 
 class TestRequest:
     def _post(self, client, token, vid="dQw4w9WgXcQ"):
@@ -130,6 +139,17 @@ class TestRequest:
         resp = self._post(client, _token(client))
         assert resp.status_code == 502
         assert resp.json() == {"error": "fetch_failed"}
+
+    def test_searchmode_off_rejects_without_creating_request(self, client, store):
+        cs = ChildStore(store, "default")
+        cs.set_setting("search_disabled", "true")
+        token = _token(client)
+        resp = self._post(client, token)
+        assert resp.status_code == 403
+        assert resp.json() == {"error": "search_disabled"}
+        _ex(client).extract_metadata.assert_not_called()
+        client.app.state.notify_callback.assert_not_awaited()
+        assert cs.get_video("dQw4w9WgXcQ") is None
 
 
 class TestRequestList:

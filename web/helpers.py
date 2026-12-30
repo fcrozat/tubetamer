@@ -8,6 +8,7 @@ from fastapi import Request
 from pydantic import BaseModel, Field
 
 from data.child_store import ChildStore
+from web.deps import get_child_store
 from i18n import SWITCHER_LOCALES, format_time, normalize_locale, normalize_time_format, t
 from utils import (
     get_today_str, get_day_utc_bounds, get_weekday,
@@ -132,6 +133,7 @@ def base_ctx(request: Request) -> dict:
         "time_format": normalize_time_format(getattr(request.app.state, "time_format", "locale")),
         "child_name": get_child_name(request),
         "multi_profile": len(profiles) > 1,
+        "search_enabled": not search_disabled(request),
         "avatar_icon": avatar_icon,
         "avatar_color": avatar_color,
         "avatar_icons": AVATAR_ICONS,
@@ -171,6 +173,17 @@ def shorts_enabled(request: Request, child_store=None) -> bool:
     if yt_cfg:
         return yt_cfg.shorts_enabled
     return False
+
+
+def search_disabled(request: Request, child_store=None) -> bool:
+    """Return true when this profile is restricted to approved/allowlisted videos."""
+    disabled = getattr(request.state, "search_disabled", None)
+    if disabled is None:
+        store = child_store or get_child_store(request)
+        disabled = request.state.search_disabled = (
+            store.get_setting("search_disabled", "").lower() == "true"
+        )
+    return disabled
 
 
 def autoload_enabled(request: Request, child_store=None) -> bool:

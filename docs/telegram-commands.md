@@ -109,6 +109,16 @@ Override schedule or limits for specific days of the week (e.g. longer screen ti
 
 Day names: mon, tue, wed, thu, fri, sat, sun. Copy targets: day names, weekdays, weekend, all.
 
+## Search Mode
+
+Search mode is enabled by default. Turning it off hides search forms and blocks new searches and video requests for that profile, including native-client API calls. Already-approved videos and allowlisted channels remain available.
+
+| Command | What It Does |
+|---------|-------------|
+| `/searchmode` | Show whether search is on or off for the selected profile |
+| `/searchmode off` | Hide search and block new video requests |
+| `/searchmode on` | Restore search and video requests |
+
 ## Shorts
 
 YouTube Shorts are short vertical videos (under 60s). When enabled, they appear in a dedicated row on the homepage. When disabled, they're hidden from the catalog, search results, and channel filters. Shorts count toward edu/fun time budgets like regular videos.

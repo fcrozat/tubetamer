@@ -18,6 +18,7 @@ from web.deps import get_child_store
 from web.helpers import (
     VIDEO_ID_RE, HeartbeatRequest, get_category_time_info, get_next_start_time,
     get_schedule_info, get_time_limit_info, localize_titles, resolve_video_category, shorts_enabled,
+    search_disabled,
 )
 from web.middleware import bearer_token
 from web.routers.search import run_search, submit_request
@@ -229,8 +230,10 @@ async def api_search(request: Request, q: str = Query("", max_length=200)):
     q = q.strip()
     if not q:
         return {"videos": [], "error": ""}
-    results, fetch_failed = await run_search(request, q)
     cs = get_child_store(request)
+    if search_disabled(request, cs):
+        return JSONResponse({"error": "search_disabled"}, status_code=403)
+    results, fetch_failed = await run_search(request, q)
     videos = []
     for r in results:
         if not VIDEO_ID_RE.match(r.get("video_id") or ""):
@@ -254,6 +257,8 @@ async def api_request(request: Request, body: RequestBody):
     400 invalid, 502 fetch_failed (YouTube could not be read).
     """
     outcome, video_id, _ = await submit_request(request, body.video_id)
+    if outcome == "search_disabled":
+        return JSONResponse({"error": "search_disabled"}, status_code=403)
     if outcome == "invalid":
         return JSONResponse({"error": "invalid"}, status_code=400)
     if outcome == "fetch_failed":

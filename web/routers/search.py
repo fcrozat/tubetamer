@@ -9,7 +9,7 @@ from web.shared import templates, limiter
 from web.deps import get_child_store, get_extractor
 from web.helpers import (
     VIDEO_ID_RE, _ERROR_MESSAGES,
-    base_ctx, get_csrf_token, validate_csrf, shorts_enabled, current_locale,
+    base_ctx, get_csrf_token, validate_csrf, shorts_enabled, search_disabled, current_locale,
 )
 from web.cache import (
     get_word_filter_patterns, title_matches_filter, invalidate_catalog_cache,
@@ -42,6 +42,8 @@ async def run_search(request: Request, q: str) -> tuple[list[dict], bool]:
     """
     state = request.app.state
     cs = get_child_store(request)
+    if search_disabled(request, cs):
+        return [], False
     extractor = get_extractor(request)
 
     # Block search queries that contain filtered words
@@ -104,7 +106,7 @@ async def run_search(request: Request, q: str) -> tuple[list[dict], bool]:
 @limiter.limit("10/minute")
 async def search_videos(request: Request, q: str = Query("", max_length=200)):
     """Search results via yt-dlp."""
-    if not q:
+    if not q or search_disabled(request, get_child_store(request)):
         return RedirectResponse(url="/", status_code=303)
 
     results, fetch_failed = await run_search(request, q)
@@ -142,14 +144,17 @@ async def submit_request(request: Request, video_id: str) -> tuple[str, str, boo
     pending video re-sends the notification if the last one is older than RENOTIFY_AFTER.
     Shared by the web form and the native-client API.
     """
+    state = request.app.state
+    cs = get_child_store(request)
+    if search_disabled(request, cs):
+        return "search_disabled", video_id, False
+
     extracted_id = extract_video_id(video_id)
     if extracted_id:
         video_id = extracted_id
     if not VIDEO_ID_RE.match(video_id):
         return "invalid", video_id, False
 
-    state = request.app.state
-    cs = get_child_store(request)
     extractor = get_extractor(request)
     profile_id = cs.profile_id
 
@@ -211,8 +216,12 @@ async def request_video(
     """Submit video for approval."""
     if not validate_csrf(request, csrf_token):
         return RedirectResponse(url="/", status_code=303)
+    if search_disabled(request, get_child_store(request)):
+        return RedirectResponse(url="/", status_code=303)
 
     outcome, video_id, existed = await submit_request(request, video_id)
+    if outcome == "search_disabled":
+        return RedirectResponse(url="/", status_code=303)
     if outcome == "invalid":
         return RedirectResponse(url="/?error=invalid_video", status_code=303)
     if outcome == "fetch_failed":
