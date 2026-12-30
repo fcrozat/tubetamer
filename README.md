@@ -200,7 +200,7 @@ Block `youtube.com` and `googlevideo.com` in your DNS resolver (Pi-hole, AdGuard
 ## Documentation
 
 - **[Setup Guide](docs/setup.md)** — full walkthrough from Telegram bot creation to device lockdown
-- [Configuration Reference](docs/configuration.md) — config.yaml options, environment variables, defaults
+- [Configuration Reference](docs/configuration.md) — config.yaml options, environment variables, defaults, and the Home Assistant admin API
 - [Android TV App](docs/android-tv.md) — build, install on the TV without ADB, first start, troubleshooting, screenshots
 - [Locale Guide](i18n/locales/README.md) — how translations work and how to add a new language
 - [Telegram Commands](docs/telegram-commands.md) — full command list for the parent bot
