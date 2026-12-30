@@ -194,6 +194,24 @@ def test_snapshot_shape_and_no_secret_leakage(client, store):
         assert secret not in response.text
 
 
+def test_snapshot_time_status_exposes_ha_booleans(client, monkeypatch):
+    monkeypatch.setattr(api_admin, "get_category_time_info", lambda **_: None)
+    monkeypatch.setattr(
+        api_admin, "get_time_limit_info", lambda **_: {"exceeded": True}
+    )
+    monkeypatch.setattr(
+        api_admin, "get_schedule_info", lambda **_: {"allowed": False}
+    )
+    monkeypatch.setattr(api_admin, "get_next_start_time", lambda **_: "tomorrow")
+
+    response = client.get("/api/v1/admin/snapshot", headers=_auth())
+    assert response.status_code == 200, response.text
+    profile = response.json()["profiles"][0]
+    assert profile["time"]["allowed"] is False
+    assert profile["time"]["exceeded"] is True
+    assert profile["time"]["next_start"] == "tomorrow"
+
+
 def test_video_status_actions_callbacks_and_cache_invalidation(client, store):
     _add_video(store, "default", VID_PENDING)
     download = AsyncMock()
