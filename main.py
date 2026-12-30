@@ -105,6 +105,7 @@ class TubeTamer:
         state.delete_on_revoke = delete_on_revoke
         state.youtube_config = self.config.youtube
         state.web_config = self.config.web
+        state.homeassistant_config = getattr(self.config, "homeassistant", None)
         state.wl_config = self.config.watch_limits
         state.locale = get_locale(self.config)
         state.time_format = get_time_format(self.config)
@@ -160,7 +161,9 @@ class TubeTamer:
 
         from starlette.middleware.sessions import SessionMiddleware
         fastapi_app.add_middleware(SecurityHeadersMiddleware)
-        fastapi_app.add_middleware(PinAuthMiddleware, pin=pin)
+        homeassistant = getattr(self.config, "homeassistant", None)
+        admin_token = homeassistant.admin_token if homeassistant else ""
+        fastapi_app.add_middleware(PinAuthMiddleware, pin=pin, admin_token=admin_token)
         fastapi_app.add_middleware(SessionMiddleware, secret_key=session_secret, max_age=86400, same_site="strict")
 
         logger.info("Web app initialized")
