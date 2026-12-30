@@ -112,6 +112,7 @@ def localize_titles(request: Request, videos: list[dict]) -> list[dict]:
 def base_ctx(request: Request) -> dict:
     """Common template context: child_name + multi_profile for base.html header."""
     vs = request.app.state.video_store
+    w_cfg = getattr(request.app.state, "web_config", None)
     profiles = vs.get_profiles() if vs else []
     # Session locale (set via the header language toggle) wins over the configured default
     locale = current_locale(request)
@@ -134,6 +135,7 @@ def base_ctx(request: Request) -> dict:
         "child_name": get_child_name(request),
         "multi_profile": len(profiles) > 1,
         "search_enabled": not search_disabled(request),
+        "embed_host": getattr(w_cfg, "embed_host", "") or "https://www.youtube.com",
         "avatar_icon": avatar_icon,
         "avatar_color": avatar_color,
         "avatar_icons": AVATAR_ICONS,

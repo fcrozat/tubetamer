@@ -8,6 +8,7 @@ web:
   port: 8080
   poll_interval: 3000  # ms between status checks on pending page
   pin: ${BRG_PIN}  # optional, empty = no auth
+  embed_host: https://www.youtube.com  # or https://www.youtube-nocookie.com
   # session_secret: auto-generated if not set
 
 telegram:

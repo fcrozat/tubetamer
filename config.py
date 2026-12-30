@@ -61,12 +61,23 @@ class WebConfig:
     session_secret: str = ""  # auto-generated if not set
     base_url: str = ""  # e.g. http://10.0.0.1:8080 — used for links in Telegram messages
     tv_apk: str = ""  # Android TV app served at /app/tubetamer.apk (default db/tubetamer.apk)
+    embed_host: str = ""  # YouTube origin used by the watch iframe
+
+    EMBED_HOSTS = (
+        "https://www.youtube.com",
+        "https://www.youtube-nocookie.com",
+    )
 
     def __post_init__(self):
         if not self.base_url:
             self.base_url = os.environ.get("BRG_BASE_URL", "")
         if not self.tv_apk:
             self.tv_apk = os.environ.get("BRG_TV_APK", "") or "db/tubetamer.apk"
+        if not self.embed_host:
+            self.embed_host = os.environ.get("BRG_EMBED_HOST", "")
+        if self.embed_host not in self.EMBED_HOSTS:
+            # Keep TT's existing youtube.com behavior as the safe default.
+            self.embed_host = self.EMBED_HOSTS[0]
 
 
 @dataclass
@@ -183,6 +194,7 @@ class Config:
                 session_secret=os.environ.get("BRG_SESSION_SECRET", ""),
                 base_url=os.environ.get("BRG_BASE_URL", ""),
                 tv_apk=os.environ.get("BRG_TV_APK", ""),
+                embed_host=os.environ.get("BRG_EMBED_HOST", ""),
             ),
             telegram=TelegramConfig(
                 bot_token=os.environ.get("BRG_BOT_TOKEN", ""),

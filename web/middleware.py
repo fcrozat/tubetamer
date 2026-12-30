@@ -45,7 +45,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
             "img-src 'self' https://i.ytimg.com https://i1.ytimg.com https://i2.ytimg.com "
             "https://i3.ytimg.com https://i4.ytimg.com https://i9.ytimg.com https://img.youtube.com; "
-            "frame-src https://www.youtube.com; "
+            "frame-src https://www.youtube.com https://www.youtube-nocookie.com; "
             "connect-src 'self' https://cdnjs.cloudflare.com; "
             "media-src 'self' https://*.googlevideo.com; "
             "worker-src 'self'; "

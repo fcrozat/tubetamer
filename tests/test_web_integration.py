@@ -25,7 +25,7 @@ from data.video_store import VideoStore
 from data.child_store import ChildStore
 from web.shared import templates, limiter, static_dir, register_filters, _rate_limit_key
 from web.cache import init_app_state, get_profile_cache
-from web.middleware import PinAuthMiddleware
+from web.middleware import PinAuthMiddleware, SecurityHeadersMiddleware
 from web.routers.auth import router as auth_router
 from web.routers.pages import router as pages_router
 from web.routers.pwa import router as pwa_router
@@ -590,6 +590,19 @@ class TestRequestFlow:
         assert resp2.status_code != 200 or resp2.json().get("status") != "pending"
 
 
+def test_security_csp_allows_both_youtube_embed_hosts():
+    app = FastAPI()
+
+    @app.get("/")
+    async def home():
+        return {"ok": True}
+
+    app.add_middleware(SecurityHeadersMiddleware)
+    resp = AppClient(app).get("/")
+    csp = resp.headers["content-security-policy"]
+    assert "frame-src https://www.youtube.com https://www.youtube-nocookie.com;" in csp
+
+
 # ---------------------------------------------------------------------------
 # Status API
 # ---------------------------------------------------------------------------
@@ -665,6 +678,15 @@ class TestWatchPage:
         # popups / top navigation are what let YouTube's in-player links escape the app
         assert not any(f in flags for f in ("allow-popups", "allow-top-navigation", "allow-popups-to-escape-sandbox"))
         assert "&playsinline=1" in text
+
+    def test_watch_embed_uses_configured_host(self, auth_client, store):
+        auth_client.app.state.web_config.embed_host = "https://www.youtube-nocookie.com"
+        cs = ChildStore(store, "default")
+        cs.add_video(video_id="embedHost12", title="Embed Host", channel_name="Test Channel")
+        cs.update_status("embedHost12", "approved")
+        text = auth_client.get("/watch/embedHost12").text
+        assert 'iframe.src = "https://www.youtube-nocookie.com"' in text
+        assert "iframe.src = 'https://www.youtube.com/embed/'" not in text
 
     def test_watch_pending_redirects(self, auth_client, store):
         cs = ChildStore(store, "default")

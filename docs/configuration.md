@@ -21,6 +21,7 @@ web:
   port: 8080             # web UI port
   poll_interval: 3000    # how often pending page checks for updates (ms)
   pin: ${BRG_PIN}        # optional — remove this line to disable PIN
+  embed_host: https://www.youtube.com  # or https://www.youtube-nocookie.com
   # session_secret: auto-generated if not set
 
 telegram:
@@ -136,6 +137,7 @@ If **no `config.yaml` exists**, everything falls back to environment variables. 
 | `BRG_PIN` | Web UI access PIN (empty = no auth) | — |
 | `BRG_SESSION_SECRET` | Session signing secret | auto-generated |
 | `BRG_TV_APK` | Android TV app file served at `/app/tubetamer.apk` | `db/tubetamer.apk` |
+| `BRG_EMBED_HOST` | YouTube iframe origin (`https://www.youtube.com` or `https://www.youtube-nocookie.com`) | `https://www.youtube.com` |
 | `BRG_POLL_INTERVAL` | Pending page poll interval (ms) | `3000` |
 | `BRG_LOCALE` | Default UI/bot language (`en`, `fr` or `nb`) | `en` |
 | `BRG_TIME_FORMAT` | Time display format (`locale`, `12h`, `24h`) | `locale` |

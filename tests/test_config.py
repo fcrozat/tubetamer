@@ -143,6 +143,22 @@ class TestConfigFromEnv:
         assert cfg.telegram.bot_token == "test_token"
 
 
+class TestEmbedHost:
+    def test_default_keeps_tubetamer_youtube_origin(self, monkeypatch):
+        monkeypatch.delenv("BRG_EMBED_HOST", raising=False)
+        assert WebConfig().embed_host == "https://www.youtube.com"
+
+    def test_environment_and_yaml_override(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("BRG_EMBED_HOST", "https://www.youtube-nocookie.com")
+        assert Config.from_env().web.embed_host == "https://www.youtube-nocookie.com"
+        cfg_file = tmp_path / "embed.yaml"
+        cfg_file.write_text("web:\n  embed_host: https://www.youtube-nocookie.com\n")
+        assert Config.from_yaml(cfg_file).web.embed_host == "https://www.youtube-nocookie.com"
+
+    def test_invalid_origin_falls_back_to_safe_default(self):
+        assert WebConfig(embed_host="https://evil.example").embed_host == "https://www.youtube.com"
+
+
 class TestLoadConfig:
     def test_load_from_path(self, config_yaml):
         cfg = load_config(str(config_yaml))

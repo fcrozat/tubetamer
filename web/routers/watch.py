@@ -176,7 +176,9 @@ async def watch_video(request: Request, video_id: str):
                 "poll_interval": poll_interval,
             })
 
-    embed_url = f"https://www.youtube.com/embed/{video_id}?enablejsapi=1"
+    w_cfg = getattr(state, "web_config", None)
+    embed_host = getattr(w_cfg, "embed_host", "") or "https://www.youtube.com"
+    embed_url = f"{embed_host}/embed/{video_id}?enablejsapi=1"
 
     return templates.TemplateResponse(request, "watch.html", {
         **base,
