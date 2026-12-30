@@ -15,6 +15,16 @@ from utils import spawn
 logger = logging.getLogger(__name__)
 
 
+def _latest_changelog_section(content: str) -> str:
+    """Return the first released section, skipping an empty Unreleased heading."""
+    released = [
+        section
+        for section in content.split("\n## ")[1:]
+        if not section.lstrip().startswith("Unreleased")
+    ]
+    return ("## " + released[0] if released else content).strip()
+
+
 class CommandsMixin:
     """General command methods extracted from TubeTamerBot."""
 
@@ -624,12 +634,7 @@ class CommandsMixin:
         try:
             with open(changelog_path, "r", encoding="utf-8") as f:
                 content = f.read()
-            sections = content.split("\n## ")
-            if len(sections) >= 2:
-                latest = "## " + sections[1].split("\n## ")[0]
-            else:
-                latest = content
-            latest = latest.strip()
+            latest = _latest_changelog_section(content)
             latest = self.tr(
                 "{app_name} v{version}\n\n{content}",
                 app_name=self.tr("App Name"),
