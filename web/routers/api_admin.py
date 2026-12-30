@@ -16,6 +16,18 @@ Contract (all routes require the dedicated admin bearer credential):
   ``{name, status: allowed|blocked, channel_id?, handle?, category?}``.
 * ``DELETE /api/v1/admin/devices/{device_id}`` revokes a device token by its
   public row id.
+* ``POST /api/v1/admin/profiles`` creates a profile; ``PATCH
+  /api/v1/admin/profiles/{profile_id}`` or ``POST .../rename`` updates it.
+  PINs are write-only: ``PUT``/``POST /profiles/{profile_id}/pin`` sets one
+  and ``DELETE`` clears it.
+* ``GET``, ``POST`` and ``DELETE /api/v1/admin/word-filters`` list, add and
+  remove global filters.  ``GET``, ``PUT``, ``PATCH`` and ``POST
+  /profiles/{profile_id}/settings`` read or write Shorts/autoload overrides.
+* ``GET``/``PUT``/``PATCH``/``POST /profiles/{profile_id}/time`` and the same
+  methods under ``/time/{day}`` read/write limits, schedules and day overrides;
+  ``POST``/``PUT .../time/bonus`` adds today's bonus.  Approved videos are
+  available from ``GET .../videos/approved`` with ``q``, ``limit`` and ``offset``.
+  Channel category and removal actions are under ``.../channels/{channel}``.
 
 The middleware performs the primary authentication check.  The small guard in
 this module also keeps the router safe if it is mounted without that middleware;
@@ -23,16 +35,20 @@ it never falls back to a child cookie or child device token.
 """
 
 import inspect
+import re
 from typing import Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
 
 from data.child_store import ChildStore
+from utils import DAY_NAMES, get_bonus_minutes, get_today_str, parse_time_input
 from version import __version__
 from web.cache import invalidate_catalog_cache, invalidate_channel_cache
 from web.helpers import (
+    autoload_enabled as autoload_enabled_for_profile,
     get_category_time_info,
     get_next_start_time,
     get_schedule_info,
@@ -40,8 +56,6 @@ from web.helpers import (
     shorts_enabled as shorts_enabled_for_profile,
 )
 from web.middleware import admin_token_matches, bearer_token
-
-router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
 
 class VideoStatusBody(BaseModel):
@@ -57,6 +71,51 @@ class ChannelBody(BaseModel):
     category: Literal["edu", "fun"] | None = None
 
 
+class WordFilterBody(BaseModel):
+    word: str = Field(min_length=1, max_length=200)
+
+
+class ProfileSettingsBody(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    # Null explicitly clears a per-profile override; omission leaves it unchanged.
+    shorts_enabled: bool | None = None
+    autoload_enabled: bool | None = None
+
+
+class TimeSettingsBody(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    # Strings are accepted for the Telegram-compatible ``off`` spelling and
+    # flexible time values such as ``8am``.  Validation is done after auth and
+    # before any write so a bad field cannot leave a partial update behind.
+    daily_limit_minutes: int | str | None = None
+    edu_limit_minutes: int | str | None = None
+    fun_limit_minutes: int | str | None = None
+    schedule_start: str | int | None = None
+    schedule_end: str | int | None = None
+    bonus_minutes: int | None = None
+    day: str | None = None
+    off: bool = False
+
+
+class BonusBody(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    minutes: int | None = None
+    bonus_minutes: int | None = None
+
+
+class ChannelCategoryBody(BaseModel):
+    category: Literal["edu", "fun"]
+
+
+class ChannelRemoveBody(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    channel: str | None = Field(default=None, max_length=200)
+    handle: str | None = Field(default=None, max_length=200)
+
+
 # These are settings, not secrets.  Keep this list explicit: dumping the whole
 # settings table would disclose session_secret and other internal bookkeeping.
 _SAFE_SETTING_KEYS = (
@@ -70,7 +129,7 @@ _SAFE_SETTING_KEYS = (
     "daily_bonus_date",
     "daily_bonus_minutes",
 )
-_DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_NAMES = DAY_NAMES
 _DAY_SETTING_KEYS = (
     "daily_limit_minutes",
     "edu_limit_minutes",
@@ -107,6 +166,124 @@ def _admin_authorized(request: Request) -> bool:
     return False
 
 
+def _error(code: str, status_code: int = 400) -> JSONResponse:
+    return JSONResponse({"error": code}, status_code=status_code)
+
+
+class AdminRoute(APIRoute):
+    """Authenticate before FastAPI parses or validates a request body.
+
+    The production middleware already does this, but the router is also usable
+    as a small embedded application.  Without this wrapper an invalid body
+    could produce a validation response before the route's bearer guard runs.
+    """
+
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
+
+        async def admin_handler(request: Request):
+            if not _admin_authorized(request):
+                return _unauthorized()
+            return await original_handler(request)
+
+        return admin_handler
+
+
+router = APIRouter(
+    prefix="/api/v1/admin", tags=["admin"], route_class=AdminRoute
+)
+
+
+async def _json_object(request: Request) -> dict | None:
+    """Read a JSON object without ever including its values in an error.
+
+    Profile/PIN routes use this deliberately: FastAPI's default validation
+    errors can contain the submitted ``input`` value, which would violate the
+    write-only PIN contract for malformed requests.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _profile_public(profile: dict) -> dict:
+    """Safe profile representation for the new profile read/write models."""
+    return {
+        "id": profile.get("id", ""),
+        "display_name": profile.get("display_name") or "",
+        "has_pin": bool(profile.get("pin")),
+        "avatar_icon": profile.get("avatar_icon") or "",
+        "avatar_color": profile.get("avatar_color") or "",
+    }
+
+
+def _profile_context(request: Request, profile_id: str) -> tuple[ChildStore | None, JSONResponse | None]:
+    video_store = getattr(request.app.state, "video_store", None)
+    if video_store is None:
+        return None, _error("store_unavailable", 503)
+    if video_store.get_profile(profile_id) is None:
+        return None, _error("profile_not_found", 404)
+    return ChildStore(video_store, profile_id), None
+
+
+def _clean_profile_name(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or len(name) > 200:
+        return None
+    return name
+
+
+def _valid_pin(value) -> bool:
+    # Match the existing parent/child PIN contract: ASCII digits only, one to
+    # eight characters.  Empty/null is the explicit no-PIN representation.
+    return value is None or value == "" or (
+        isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}", value) is not None
+    )
+
+
+def _profile_id_from_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())[:20]
+
+
+def _find_channel(store: ChildStore, name_or_handle: str) -> dict | None:
+    raw = name_or_handle.strip()
+    resolved = store.resolve_channel_name(raw) or raw
+    for channel in _channels(store):
+        if channel["name"].casefold() == resolved.casefold():
+            return channel
+        if raw and channel["handle"].casefold() == raw.casefold():
+            return channel
+    return None
+
+
+def _invalidate_all_caches(state) -> None:
+    """Invalidate every catalog without starting a network refresh."""
+    _ensure_cache_state(state)
+    invalidate_catalog_cache(state)
+    for cache in state.channel_caches.values():
+        cache["updated_at"] = 0.0
+
+
+def _invalidate_deleted_profile(state, profile_id: str) -> None:
+    """Drop a deleted profile's caches as well as marking shared caches stale."""
+    _invalidate_all_caches(state)
+    state.catalog_caches.pop(profile_id, None)
+    state.channel_caches.pop(profile_id, None)
+    state.catalog_cache_times.pop(profile_id, None)
+
+
+def _invalidate_word_filters(state) -> None:
+    # Catalog builders and Shorts/search/read models all consult this cache.
+    # Channel rows themselves are unfiltered and need not be fetched again.
+    _ensure_cache_state(state)
+    invalidate_catalog_cache(state)
+    state.word_filter_cache = None
+
+
 def _video(row: dict, profile_id: str = "") -> dict:
     """Return an allowlisted video representation, never a raw database row."""
     return {
@@ -122,6 +299,16 @@ def _video(row: dict, profile_id: str = "") -> dict:
         "is_short": bool(row.get("is_short")),
         "profile_id": row.get("profile_id") or profile_id,
     }
+
+
+def _approved_video(row: dict, profile_id: str) -> dict:
+    result = _video(row, profile_id)
+    result.update({
+        "view_count": int(row.get("view_count") or 0),
+        "last_viewed_at": row.get("last_viewed_at"),
+        "download_status": row.get("download_status") or "",
+    })
+    return result
 
 
 def _stats(store: ChildStore) -> dict:
@@ -205,6 +392,8 @@ def _ensure_cache_state(state) -> None:
         state.catalog_cache_times = {}
     if not hasattr(state, "channel_caches"):
         state.channel_caches = {}
+    if not hasattr(state, "catalog_caches"):
+        state.catalog_caches = {}
     if not hasattr(state, "word_filter_cache"):
         state.word_filter_cache = None
 
@@ -220,6 +409,231 @@ def _invalidate_channel(state, profile_id: str) -> None:
     # profile-scoped catalog invalidation explicit for embedded app states.
     invalidate_catalog_cache(state, profile_id)
     invalidate_channel_cache(state, profile_id)
+
+
+@router.post("/profiles")
+async def admin_create_profile(request: Request):
+    """Create a profile; ``pin`` is accepted only in the request body."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    video_store = getattr(request.app.state, "video_store", None)
+    if video_store is None:
+        return _error("store_unavailable", 503)
+    body = await _json_object(request)
+    if body is None:
+        return _error("invalid_json")
+
+    raw_name = body.get("display_name", body.get("name"))
+    if "display_name" in body and "name" in body and body["display_name"] != body["name"]:
+        return _error("invalid_profile_name")
+    name = _clean_profile_name(raw_name)
+    if name is None:
+        return _error("invalid_profile_name")
+    pin = body.get("pin", "")
+    if not _valid_pin(pin):
+        # Do not include the supplied value in this response.
+        return _error("invalid_pin")
+    pin = pin or ""
+
+    requested_id = body.get("profile_id", body.get("id"))
+    if requested_id is None:
+        profile_id = _profile_id_from_name(name)
+        if not profile_id:
+            return _error("invalid_profile_name")
+    else:
+        if not isinstance(requested_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,49}", requested_id):
+            return _error("invalid_profile_id")
+        profile_id = requested_id
+
+    if video_store.get_profile(profile_id) is not None:
+        return _error("profile_exists", 409)
+    if any(
+        (p.get("display_name") or "").casefold() == name.casefold()
+        for p in video_store.get_profiles()
+    ):
+        return _error("profile_name_exists", 409)
+    if not video_store.create_profile(profile_id, name, pin=pin):
+        return _error("profile_exists", 409)
+    # The first profile can migrate legacy ``default`` rows.  Invalidate all
+    # caches so no old profile/catalog representation survives that migration.
+    _invalidate_all_caches(request.app.state)
+    return {"ok": True, "profile": _profile_public(video_store.get_profile(profile_id))}
+
+
+@router.patch("/profiles/{profile_id}")
+@router.post("/profiles/{profile_id}/rename")
+async def admin_update_profile(request: Request, profile_id: str):
+    """Rename a profile and optionally set/clear its PIN, write-only."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    body = await _json_object(request)
+    if body is None:
+        return _error("invalid_json")
+
+    has_name = "display_name" in body or "name" in body
+    has_pin = "pin" in body
+    if not has_name and not has_pin:
+        return _error("invalid_profile")
+    raw_name = body.get("display_name", body.get("name"))
+    if "display_name" in body and "name" in body and body["display_name"] != body["name"]:
+        return _error("invalid_profile_name")
+    name = _clean_profile_name(raw_name) if has_name else None
+    if has_name and name is None:
+        return _error("invalid_profile_name")
+    new_pin = body.get("pin") if has_pin else None
+    if has_pin and not _valid_pin(new_pin):
+        return _error("invalid_pin")
+
+    video_store = request.app.state.video_store
+    if name is not None and any(
+        p["id"] != profile_id and (p.get("display_name") or "").casefold() == name.casefold()
+        for p in video_store.get_profiles()
+    ):
+        return _error("profile_name_exists", 409)
+    changes = {}
+    if has_name:
+        changes["display_name"] = name
+    if has_pin:
+        # VideoStore.update_profile revokes all live device tokens whenever a
+        # PIN is supplied, including clearing it.  Never return the value.
+        changes["pin"] = new_pin or ""
+    if not video_store.update_profile(profile_id, **changes):
+        return _error("profile_not_found", 404)
+    return {"ok": True, "profile": _profile_public(video_store.get_profile(profile_id))}
+
+
+@router.delete("/profiles/{profile_id}")
+async def admin_delete_profile(request: Request, profile_id: str):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    video_store = getattr(request.app.state, "video_store", None)
+    if video_store is None:
+        return _error("store_unavailable", 503)
+    if video_store.get_profile(profile_id) is None:
+        return _error("profile_not_found", 404)
+    # VideoStore.delete_profile performs the existing cascade: videos, channels,
+    # watch/search history, prefixed settings, and device tokens.
+    if not video_store.delete_profile(profile_id):
+        return _error("profile_not_found", 404)
+    _invalidate_deleted_profile(request.app.state, profile_id)
+    return {"ok": True, "profile_id": profile_id, "deleted": True}
+
+
+async def _update_pin(request: Request, profile_id: str, clear: bool = False):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    _store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    if clear:
+        new_pin = ""
+    else:
+        body = await _json_object(request)
+        if body is None or "pin" not in body:
+            return _error("invalid_pin")
+        new_pin = body["pin"]
+        if not _valid_pin(new_pin):
+            # In particular, do not reflect an invalid PIN in a 422 response.
+            return _error("invalid_pin")
+        new_pin = new_pin or ""
+    if not request.app.state.video_store.update_profile(profile_id, pin=new_pin):
+        return _error("profile_not_found", 404)
+    return {"ok": True, "profile_id": profile_id, "has_pin": bool(new_pin)}
+
+
+@router.put("/profiles/{profile_id}/pin")
+@router.post("/profiles/{profile_id}/pin")
+async def admin_set_pin(request: Request, profile_id: str):
+    return await _update_pin(request, profile_id)
+
+
+@router.delete("/profiles/{profile_id}/pin")
+async def admin_clear_pin(request: Request, profile_id: str):
+    return await _update_pin(request, profile_id, clear=True)
+
+
+def _timezone(request: Request) -> str:
+    wl_cfg = getattr(request.app.state, "wl_config", None)
+    return getattr(wl_cfg, "timezone", "") or ""
+
+
+def _setting_key(day: str | None, key: str) -> str:
+    return f"{day}_{key}" if day else key
+
+
+def _effective_setting(store: ChildStore, day: str | None, key: str) -> str:
+    return store.get_setting(_setting_key(day, key), "") or store.get_setting(key, "")
+
+
+def _parse_limit(value, day: str | None) -> tuple[str, int]:
+    """Return a stored limit and its numeric value.
+
+    Global ``off``/zero is an explicit disabled value (``0``).  A day-level
+    ``off``/zero clears the override so the normal default applies instead.
+    """
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a limit")
+    if value is None:
+        return ("" if day else "0"), 0
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or raw.casefold() == "off" or raw == "0":
+            return ("" if day else "0"), 0
+        if not raw.isdigit():
+            raise ValueError("limit must be minutes or off")
+        minutes = int(raw)
+    elif isinstance(value, int):
+        minutes = value
+    else:
+        raise ValueError("limit must be minutes or off")
+    if minutes < 0:
+        raise ValueError("limit cannot be negative")
+    if minutes == 0:
+        return ("" if day else "0"), 0
+    return str(minutes), minutes
+
+
+def _parse_schedule(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        raise ValueError("boolean is not a time")
+    raw = str(value).strip()
+    if not raw or raw.casefold() == "off":
+        return ""
+    parsed = parse_time_input(raw)
+    if parsed is None:
+        raise ValueError("invalid time")
+    return parsed
+
+
+def _validate_bonus_amount(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or value > 480:
+        raise ValueError("bonus must be 1..480 minutes")
+    return value
+
+
+def _bonus_update(store: ChildStore, request: Request, amount: int) -> dict:
+    """Calculate a bonus update without writing any settings."""
+    amount = _validate_bonus_amount(amount)
+    today = get_today_str(_timezone(request))
+    # get_bonus_minutes implements the existing date-scoped bonus semantics.
+    total = get_bonus_minutes(store, today) + amount
+    return {"date": today, "minutes": total}
+
+
+def _write_bonus(store: ChildStore, bonus: dict) -> None:
+    store.set_setting("daily_bonus_minutes", str(bonus["minutes"]))
+    store.set_setting("daily_bonus_date", bonus["date"])
+
+
+def _add_bonus(store: ChildStore, request: Request, amount: int) -> dict:
+    bonus = _bonus_update(store, request, amount)
+    _write_bonus(store, bonus)
+    return bonus
 
 
 @router.get("/snapshot")
@@ -264,6 +678,414 @@ async def admin_snapshot(request: Request):
         "profiles": profiles,
         "pending_requests": global_pending,
     }
+
+
+@router.get("/word-filters")
+@router.get("/filters")
+async def admin_word_filters(request: Request):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    video_store = getattr(request.app.state, "video_store", None)
+    if video_store is None:
+        return _error("store_unavailable", 503)
+    words = video_store.get_word_filters()
+    return {"ok": True, "word_filters": words}
+
+
+@router.post("/word-filters")
+@router.post("/filters")
+async def admin_add_word_filter(request: Request, body: WordFilterBody):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    video_store = getattr(request.app.state, "video_store", None)
+    if video_store is None:
+        return _error("store_unavailable", 503)
+    word = body.word.strip()
+    if not word:
+        return _error("invalid_word_filter")
+    added = video_store.add_word_filter(word)
+    _invalidate_word_filters(request.app.state)
+    return {
+        "ok": True,
+        "added": added,
+        "word": word.lower(),
+        "word_filters": video_store.get_word_filters(),
+    }
+
+
+async def _remove_word_filter(request: Request, word: str):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    video_store = getattr(request.app.state, "video_store", None)
+    if video_store is None:
+        return _error("store_unavailable", 503)
+    word = word.strip()
+    if not word:
+        return _error("invalid_word_filter")
+    if not video_store.remove_word_filter(word):
+        return _error("word_filter_not_found", 404)
+    _invalidate_word_filters(request.app.state)
+    return {
+        "ok": True,
+        "removed": True,
+        "word": word.lower(),
+        "word_filters": video_store.get_word_filters(),
+    }
+
+
+@router.delete("/word-filters/{word}")
+@router.delete("/filters/{word}")
+async def admin_remove_word_filter(request: Request, word: str):
+    return await _remove_word_filter(request, word)
+
+
+@router.delete("/word-filters")
+@router.delete("/filters")
+async def admin_remove_word_filter_body(request: Request, body: WordFilterBody):
+    return await _remove_word_filter(request, body.word)
+
+
+@router.post("/word-filters/remove")
+@router.post("/filters/remove")
+async def admin_remove_word_filter_action(request: Request, body: WordFilterBody):
+    return await _remove_word_filter(request, body.word)
+
+
+@router.get("/profiles/{profile_id}/settings")
+async def admin_read_settings(request: Request, profile_id: str):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "settings": _settings(store),
+        "shorts_enabled": shorts_enabled_for_profile(request, store),
+        "autoload_enabled": autoload_enabled_for_profile(request, store),
+    }
+
+
+@router.put("/profiles/{profile_id}/settings")
+@router.patch("/profiles/{profile_id}/settings")
+@router.post("/profiles/{profile_id}/settings")
+async def admin_write_settings(request: Request, profile_id: str, body: ProfileSettingsBody):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    fields = body.model_fields_set.intersection({"shorts_enabled", "autoload_enabled"})
+    if not fields:
+        return _error("empty_update")
+    for key in fields:
+        value = getattr(body, key)
+        # Null clears the override; the native helpers then use their defaults.
+        store.set_setting(key, "" if value is None else str(value).lower())
+    if "shorts_enabled" in fields:
+        # Shorts also controls whether channel Shorts are fetched/cached.
+        _invalidate_channel(request.app.state, profile_id)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "settings": _settings(store),
+        "shorts_enabled": shorts_enabled_for_profile(request, store),
+        "autoload_enabled": autoload_enabled_for_profile(request, store),
+    }
+
+
+@router.post("/profiles/{profile_id}/time/bonus")
+@router.put("/profiles/{profile_id}/time/bonus")
+async def admin_add_bonus(request: Request, profile_id: str, body: BonusBody):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    values = [value for value in (body.minutes, body.bonus_minutes) if value is not None]
+    if not values or any(value != values[0] for value in values[1:]):
+        return _error("invalid_bonus")
+    try:
+        amount = _validate_bonus_amount(values[0])
+        bonus = _add_bonus(store, request, amount)
+    except (TypeError, ValueError):
+        return _error("invalid_bonus")
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "bonus": bonus,
+        "settings": _settings(store),
+    }
+
+
+@router.get("/profiles/{profile_id}/time")
+async def admin_read_time(request: Request, profile_id: str):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    days = {}
+    for day in _DAY_NAMES:
+        overrides = {
+            key: store.get_setting(f"{day}_{key}", "")
+            for key in _DAY_SETTING_KEYS
+            if store.get_setting(f"{day}_{key}", "") != ""
+        }
+        if overrides:
+            days[day] = overrides
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "settings": _settings(store),
+        "days": days,
+        "time": _time_status(request, store),
+    }
+
+
+@router.get("/profiles/{profile_id}/time/{day}")
+async def admin_read_day_time(request: Request, profile_id: str, day: str):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    if day not in _DAY_NAMES:
+        return _error("invalid_day")
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    overrides = {
+        key: store.get_setting(f"{day}_{key}", "")
+        for key in _DAY_SETTING_KEYS
+        if store.get_setting(f"{day}_{key}", "") != ""
+    }
+    effective = {key: _effective_setting(store, day, key) for key in _DAY_SETTING_KEYS}
+    return {"ok": True, "profile_id": profile_id, "day": day,
+            "overrides": overrides, "effective": effective}
+
+
+@router.put("/profiles/{profile_id}/time")
+@router.patch("/profiles/{profile_id}/time")
+@router.post("/profiles/{profile_id}/time")
+@router.put("/profiles/{profile_id}/time/{day}")
+@router.patch("/profiles/{profile_id}/time/{day}")
+@router.post("/profiles/{profile_id}/time/{day}")
+async def admin_write_time(
+    request: Request,
+    profile_id: str,
+    body: TimeSettingsBody,
+    day: str | None = None,
+):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    if day and body.day and day != body.day:
+        return _error("conflicting_day")
+    selected_day = day or body.day
+    if selected_day is not None and selected_day not in _DAY_NAMES:
+        return _error("invalid_day")
+
+    fields = body.model_fields_set
+    limit_keys = ("daily_limit_minutes", "edu_limit_minutes", "fun_limit_minutes")
+    schedule_keys = ("schedule_start", "schedule_end")
+    if body.off:
+        if any(key in fields for key in (*limit_keys, *schedule_keys, "bonus_minutes")):
+            return _error("conflicting_fields")
+        # Match /time off versus /time <day> off: global limits are disabled,
+        # while day-level off removes overrides and restores default fallback.
+        keys_to_clear = _DAY_SETTING_KEYS if selected_day else limit_keys
+        for key in keys_to_clear:
+            store.set_setting(_setting_key(selected_day, key), "" if selected_day else "0")
+        return {"ok": True, "profile_id": profile_id, "day": selected_day,
+                "settings": _settings(store)}
+
+    updates: dict[str, str] = {}
+    positive_flat = False
+    positive_categories = []
+    for key in limit_keys:
+        if key not in fields:
+            continue
+        try:
+            stored, minutes = _parse_limit(getattr(body, key), selected_day)
+        except ValueError:
+            return _error("invalid_limit")
+        updates[key] = stored
+        if minutes > 0:
+            if key == "daily_limit_minutes":
+                positive_flat = True
+            else:
+                positive_categories.append(key)
+    if positive_flat and positive_categories:
+        return _error("conflicting_limits")
+    if positive_flat:
+        # Simple mode replaces category budgets.  Write an explicit zero for
+        # the other mode, including when the request also says ``off``: an
+        # empty day override would inherit the global category budgets.
+        for key in ("edu_limit_minutes", "fun_limit_minutes"):
+            updates[key] = "0"
+    elif positive_categories:
+        # Category mode replaces the flat daily cap, including for a day
+        # override where an empty value would incorrectly inherit that cap.
+        updates["daily_limit_minutes"] = "0"
+
+    schedule_updates: dict[str, str] = {}
+    for key in schedule_keys:
+        if key not in fields:
+            continue
+        try:
+            schedule_updates[key] = _parse_schedule(getattr(body, key))
+        except ValueError:
+            return _error("invalid_time")
+    if schedule_updates:
+        start = schedule_updates.get(
+            "schedule_start", _effective_setting(store, selected_day, "schedule_start")
+        )
+        end = schedule_updates.get(
+            "schedule_end", _effective_setting(store, selected_day, "schedule_end")
+        )
+        if start and end and start == end:
+            return _error("schedule_start_equals_end")
+
+    bonus_amount = None
+    bonus = None
+    if "bonus_minutes" in fields:
+        try:
+            bonus_amount = _validate_bonus_amount(body.bonus_minutes)
+            # Read and validate the existing bonus before any other write.  A
+            # corrupt legacy value must not turn a combined request into a
+            # partial update or a 500 after the limits were saved.
+            bonus = _bonus_update(store, request, bonus_amount)
+        except (TypeError, ValueError):
+            return _error("invalid_bonus")
+    if not updates and not schedule_updates and bonus_amount is None:
+        return _error("empty_update")
+
+    # All validation is complete before the first write.
+    for key, value in {**updates, **schedule_updates}.items():
+        store.set_setting(_setting_key(selected_day, key), value)
+    if bonus is not None:
+        _write_bonus(store, bonus)
+    result = {"ok": True, "profile_id": profile_id, "day": selected_day,
+              "settings": _settings(store)}
+    if bonus is not None:
+        result["bonus"] = bonus
+    return result
+
+
+@router.get("/profiles/{profile_id}/videos/approved")
+@router.get("/profiles/{profile_id}/approved-videos")
+async def admin_approved_videos(
+    request: Request,
+    profile_id: str,
+    q: str = Query("", max_length=200),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=100000),
+):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    query = q.strip()
+    if query:
+        rows, total = store.search_approved_page(query, limit=limit, offset=offset)
+    else:
+        rows, total = store.get_approved_page(page_size=limit, offset=offset)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "videos": [_approved_video(row, profile_id) for row in rows],
+        "total": total,
+        "count": len(rows),
+        "query": query,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < total,
+    }
+
+
+@router.patch("/profiles/{profile_id}/channels/{channel}")
+async def admin_channel_category(request: Request, profile_id: str, channel: str,
+                                 body: ChannelCategoryBody):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    current = _find_channel(store, channel)
+    if current is None:
+        return _error("channel_not_found", 404)
+    if current["status"] != "allowed":
+        return _error("channel_not_allowed", 409)
+    store.set_channel_category(current["name"], body.category)
+    videos_updated = store.set_channel_videos_category(
+        current["name"], body.category, channel_id=current["channel_id"] or ""
+    )
+    _invalidate_channel(request.app.state, profile_id)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "channel": _find_channel(store, current["name"]),
+        "videos_updated": videos_updated,
+    }
+
+
+async def _remove_channel(request: Request, profile_id: str, name_or_handle: str):
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    name_or_handle = name_or_handle.strip()
+    if not name_or_handle:
+        return _error("invalid_channel_name")
+    current = _find_channel(store, name_or_handle)
+    if current is None or not store.remove_channel(current["name"]):
+        return _error("channel_not_found", 404)
+    deleted_videos = 0
+    if current["status"] == "allowed":
+        # This is the existing unallow behavior: approved rows fetched through
+        # an allowlisted channel are removed from that profile's catalog too.
+        deleted_videos = store.delete_channel_videos(
+            current["name"], channel_id=current["channel_id"] or ""
+        )
+    _invalidate_channel(request.app.state, profile_id)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "channel": current,
+        "deleted_videos": deleted_videos,
+    }
+
+
+@router.delete("/profiles/{profile_id}/channels/{channel}")
+async def admin_remove_channel(request: Request, profile_id: str, channel: str):
+    return await _remove_channel(request, profile_id, channel)
+
+
+async def _channel_remove_body_value(body: ChannelRemoveBody) -> str | None:
+    values = [value.strip() for value in (body.name, body.channel, body.handle)
+              if value and value.strip()]
+    if not values or any(value.casefold() != values[0].casefold() for value in values[1:]):
+        return None
+    return values[0]
+
+
+@router.delete("/profiles/{profile_id}/channels")
+async def admin_remove_channel_body(request: Request, profile_id: str, body: ChannelRemoveBody):
+    value = await _channel_remove_body_value(body)
+    if value is None:
+        return _error("invalid_channel_name")
+    return await _remove_channel(request, profile_id, value)
+
+
+@router.post("/profiles/{profile_id}/channels/remove")
+async def admin_remove_channel_action(request: Request, profile_id: str, body: ChannelRemoveBody):
+    value = await _channel_remove_body_value(body)
+    if value is None:
+        return _error("invalid_channel_name")
+    return await _remove_channel(request, profile_id, value)
 
 
 @router.post("/profiles/{profile_id}/videos/{video_id}/status")
@@ -331,18 +1153,26 @@ async def admin_channel(request: Request, profile_id: str, body: ChannelBody):
         handle=body.handle,
         category=body.category,
     )
+    channel = _find_channel(store, name) or {
+        "name": name, "status": body.status, "channel_id": body.channel_id or "",
+        "handle": body.handle or "", "category": body.category or "",
+    }
+    videos_updated = 0
+    if body.category is not None:
+        # Keep the channel default and existing video overrides in sync.  The
+        # store helper uses channel_id when available, avoiding same-name
+        # channels with different YouTube identities.
+        videos_updated = store.set_channel_videos_category(
+            channel["name"], body.category, channel_id=channel["channel_id"] or ""
+        )
     _invalidate_channel(request.app.state, profile_id)
-    channel = next(
-        (row for row in _channels(store) if row["name"].casefold() == name.casefold()),
-        {"name": name, "status": body.status, "channel_id": body.channel_id or "",
-         "handle": body.handle or "", "category": body.category or ""},
-    )
     return {
         "ok": True,
         "profile_id": profile_id,
         "name": name,
         "status": body.status,
         "channel": channel,
+        "videos_updated": videos_updated,
     }
 
 

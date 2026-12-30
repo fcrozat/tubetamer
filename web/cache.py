@@ -325,11 +325,20 @@ def title_matches_filter(title: str, patterns: list[re.Pattern]) -> bool:
 
 def invalidate_catalog_cache(state, profile_id: str = ""):
     """Mark catalog cache and word filter cache as stale."""
+    times = getattr(state, "catalog_cache_times", None)
+    if times is None:
+        times = {}
+        state.catalog_cache_times = times
     if profile_id:
-        state.catalog_cache_times[profile_id] = 0.0
+        times[profile_id] = 0.0
     else:
-        for k in list(state.catalog_cache_times):
-            state.catalog_cache_times[k] = 0.0
+        # A catalog can exist without a timestamp in small embedded apps or
+        # while a cache is being rebuilt.  Invalidate both maps so those
+        # entries cannot remain usable after a global change.
+        keys = set(times)
+        keys.update(getattr(state, "catalog_caches", None) or {})
+        for k in keys:
+            times[k] = 0.0
     state.word_filter_cache = None
 
 

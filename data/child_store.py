@@ -61,14 +61,21 @@ class ChildStore:
     def get_requested_approved(self, limit=100):
         return self._store.get_requested_approved(limit, profile_id=self.profile_id)
 
-    def get_approved_page(self, page=0, page_size=24):
-        return self._store.get_approved_page(page, page_size, profile_id=self.profile_id)
+    def get_approved_page(self, page=0, page_size=24, offset=None):
+        return self._store.get_approved_page(
+            page, page_size, profile_id=self.profile_id, offset=offset
+        )
 
     def get_approved_shorts(self, limit=50):
         return self._store.get_approved_shorts(limit, profile_id=self.profile_id)
 
     def search_approved(self, query, limit=50):
         return self._store.search_approved(query, limit, profile_id=self.profile_id)
+
+    def search_approved_page(self, query, limit=50, offset=0):
+        return self._store.search_approved_page(
+            query, limit, offset, profile_id=self.profile_id
+        )
 
     def get_active_videos(self, limit=50):
         return self._store.get_active_videos(limit, profile_id=self.profile_id)

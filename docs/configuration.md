@@ -74,6 +74,15 @@ The integration uses `GET /api/v1/admin/snapshot`, video status/channel actions,
 and device revocation under `/api/v1/admin/`. Without a configured token, these
 routes reject all credentials rather than falling back to child authentication.
 
+The `feature/ha-support` branch also exposes extended admin routes for HA or
+other trusted admin clients: profile create/rename/delete and write-only PIN
+updates, global word filters, Shorts/autoload settings, time limits/schedules/day
+overrides/bonus, approved-video search/pagination, and channel category/removal.
+JSON write bodies use `null` to clear a per-profile settings override; time
+limits accept minutes or `off`, and day-level `off` clears that day's overrides.
+See `web/routers/api_admin.py` for the exact route and payload contract. The HA
+integration itself remains an MVP and does not yet call every extended route.
+
 ### Android TV app
 
 The TV app needs no extra setting, but it only plays videos the server has downloaded: turn on `local_playback.enabled`, otherwise the TV shows "Local playback is off on the server". Each TV signs in with the child's profile and PIN and gets its own token; list or revoke TVs with `/devices` in Telegram. To install the app from the server, put the APK at `web.tv_apk` (default `db/tubetamer.apk`); it is then downloadable at `/app/tubetamer.apk`. See [Android TV app](android-tv.md).
