@@ -7,6 +7,7 @@ All configuration lives in two files:
 BRG_BOT_TOKEN=123456789:ABCdefGhIjKlMnOpQrStUvWxYz
 BRG_ADMIN_CHAT_ID=987654321
 BRG_PIN=1234
+BRG_HA_ADMIN_TOKEN=use-a-long-random-admin-secret
 ```
 
 **`config.yaml`** — app behavior (references `.env` variables via `${VAR}` syntax):
@@ -23,6 +24,10 @@ web:
   pin: ${BRG_PIN}        # optional — remove this line to disable PIN
   embed_host: https://www.youtube.com  # or https://www.youtube-nocookie.com
   # session_secret: auto-generated if not set
+
+homeassistant:
+  # Dedicated bearer credential for /api/v1/admin/ only.
+  admin_token: ${BRG_HA_ADMIN_TOKEN}
 
 telegram:
   bot_token: ${BRG_BOT_TOKEN}
@@ -57,6 +62,17 @@ local_playback:
   subtitle_langs: en,fr          # "all", "en,fr,es", or "" to disable subtitles
   retention_days: 1              # auto-delete video files after N days (0 = keep forever)
 ```
+
+### Home Assistant admin API
+
+Set `BRG_HA_ADMIN_TOKEN` (or `homeassistant.admin_token`) to a long random
+secret to enable the dedicated admin API used by the Home Assistant integration.
+It is independent from child profile PINs and native-device tokens. Keep it out
+of child clients and use HTTPS when the API is reachable outside the trusted LAN.
+
+The integration uses `GET /api/v1/admin/snapshot`, video status/channel actions,
+and device revocation under `/api/v1/admin/`. Without a configured token, these
+routes reject all credentials rather than falling back to child authentication.
 
 ### Android TV app
 
@@ -135,6 +151,7 @@ If **no `config.yaml` exists**, everything falls back to environment variables. 
 | `BRG_WEB_HOST` | Web server bind address | `0.0.0.0` |
 | `BRG_WEB_PORT` | Web server port | `8080` |
 | `BRG_PIN` | Web UI access PIN (empty = no auth) | — |
+| `BRG_HA_ADMIN_TOKEN` | Dedicated bearer credential for the Home Assistant admin API | — |
 | `BRG_SESSION_SECRET` | Session signing secret | auto-generated |
 | `BRG_TV_APK` | Android TV app file served at `/app/tubetamer.apk` | `db/tubetamer.apk` |
 | `BRG_EMBED_HOST` | YouTube iframe origin (`https://www.youtube.com` or `https://www.youtube-nocookie.com`) | `https://www.youtube.com` |
