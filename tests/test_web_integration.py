@@ -222,6 +222,14 @@ class TestPageLoads:
         assert resp.headers.get("service-worker-allowed", "") == "/"
         assert "tubetamer-static-v" in resp.text
 
+    def test_service_worker_has_navigation_timeout_and_retry_page(self, client):
+        resp = client.get("/service-worker.js")
+        assert resp.status_code == 200
+        assert "NAVIGATION_TIMEOUT_MS = 8000" in resp.text
+        assert 'request.mode === "navigate"' in resp.text
+        assert "status: 503" in resp.text
+        assert "TubeTamer is unreachable" in resp.text
+
     def test_home_includes_pwa_metadata(self, auth_client):
         resp = auth_client.get("/")
         assert resp.status_code == 200
