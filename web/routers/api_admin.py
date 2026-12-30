@@ -55,7 +55,12 @@ from web.helpers import (
     get_time_limit_info,
     shorts_enabled as shorts_enabled_for_profile,
 )
-from web.middleware import admin_token_matches, bearer_token
+from web.middleware import (
+    admin_token_matches,
+    bearer_token,
+    configured_admin_token,
+    security_headers,
+)
 
 
 class VideoStatusBody(BaseModel):
@@ -140,19 +145,9 @@ _DAY_SETTING_KEYS = (
 
 
 def _unauthorized() -> JSONResponse:
-    return JSONResponse({"error": "invalid_token"}, status_code=401)
-
-
-def _configured_admin_token(request: Request) -> str:
-    """Read the configured credential without exposing it in responses/logs."""
-    state = request.app.state
-    config = getattr(state, "homeassistant_config", None)
-    if config is not None:
-        if isinstance(config, dict):
-            return str(config.get("admin_token", "") or "")
-        return str(getattr(config, "admin_token", "") or "")
-    # Useful for small embedded apps/tests which do not use Config object.
-    return str(getattr(state, "admin_token", "") or "")
+    return JSONResponse(
+        {"error": "invalid_token"}, status_code=401, headers=security_headers()
+    )
 
 
 def _admin_authorized(request: Request) -> bool:
@@ -160,7 +155,7 @@ def _admin_authorized(request: Request) -> bool:
         return True
     # Do not inspect request.session here: admin authentication is exclusively
     # the dedicated bearer credential, never a child cookie fallback.
-    if admin_token_matches(bearer_token(request), _configured_admin_token(request)):
+    if admin_token_matches(bearer_token(request), configured_admin_token(request)):
         request.state.admin_authenticated = True
         return True
     return False

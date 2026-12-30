@@ -131,7 +131,9 @@ def _create_test_app(store: VideoStore, pin: str = "1234") -> FastAPI:
     state.extractor = _mock_extractor()
     init_app_state(state)
 
-    # Middleware (order matters — last added = first executed)
+    # Middleware (order matters — last added = first executed). Match production
+    # so early authentication responses exercise the same security-header path.
+    test_app.add_middleware(SecurityHeadersMiddleware)
     if pin:
         test_app.add_middleware(PinAuthMiddleware, pin=pin)
     test_app.add_middleware(SessionMiddleware, secret_key="test-secret", max_age=3600)
