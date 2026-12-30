@@ -39,15 +39,25 @@ def admin_token_matches(provided: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Add security headers to all responses."""
+def configured_admin_token(request: Request, configured: str = "") -> str:
+    """Resolve the dedicated admin credential from middleware or app state."""
+    if configured:
+        return configured
+    config = getattr(request.app.state, "homeassistant_config", None)
+    if config is not None:
+        if isinstance(config, dict):
+            return str(config.get("admin_token", "") or "")
+        return str(getattr(config, "admin_token", "") or "")
+    return str(getattr(request.app.state, "admin_token", "") or "")
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Content-Security-Policy"] = (
+
+def security_headers() -> dict[str, str]:
+    """Return headers shared by normal and early authentication responses."""
+    return {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Content-Security-Policy": (
             "default-src 'self'; "
             "manifest-src 'self'; "
             "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
@@ -60,7 +70,16 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "worker-src 'self'; "
             "object-src 'none'; "
             "base-uri 'self'"
-        )
+        ),
+    }
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Add security headers to all responses."""
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers.update(security_headers())
         return response
 
 
@@ -72,17 +91,6 @@ class PinAuthMiddleware(BaseHTTPMiddleware):
         self.pin = pin  # legacy single-PIN (used for backwards compat check)
         self.admin_token = str(admin_token or "")
 
-    @staticmethod
-    def _configured_admin_token(request: Request, configured: str) -> str:
-        if configured:
-            return configured
-        config = getattr(request.app.state, "homeassistant_config", None)
-        if config is None:
-            return str(getattr(request.app.state, "admin_token", "") or "")
-        if isinstance(config, dict):
-            return str(config.get("admin_token", "") or "")
-        return str(getattr(config, "admin_token", "") or "")
-
     async def dispatch(self, request: Request, call_next) -> Response:
         path = request.url.path
         token = bearer_token(request)
@@ -90,13 +98,15 @@ class PinAuthMiddleware(BaseHTTPMiddleware):
         # The admin credential is valid only below this dedicated prefix.  Do
         # not resolve it as a child device token or use a cookie as a fallback.
         is_admin_path = path == _ADMIN_API_PREFIX or path.startswith(_ADMIN_API_PREFIX + "/")
-        expected_admin_token = self._configured_admin_token(request, self.admin_token)
+        expected_admin_token = configured_admin_token(request, self.admin_token)
         if is_admin_path:
             if admin_token_matches(token, expected_admin_token):
                 request.state.admin_authenticated = True
                 request.scope["admin_authenticated"] = True
                 return await call_next(request)
-            return JSONResponse({"error": "invalid_token"}, status_code=401)
+            return JSONResponse(
+                {"error": "invalid_token"}, status_code=401, headers=security_headers()
+            )
         # Allow unauthenticated access to login, static assets, and specific read-only APIs
         if path.startswith(("/login", "/static")):
             return await call_next(request)
