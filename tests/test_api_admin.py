@@ -349,3 +349,441 @@ def test_homeassistant_config_yaml_env_and_repr(tmp_path, monkeypatch):
     config_file.write_text("homeassistant: {}\n", encoding="utf-8")
     assert Config.from_yaml(config_file).homeassistant.admin_token == "env-secret"
     assert Config.from_env().homeassistant.admin_token == "env-secret"
+
+
+def test_profile_crud_pin_is_write_only_and_revokes_devices(client, store):
+    created = client.post(
+        "/api/v1/admin/profiles",
+        json={"display_name": "Charlie", "pin": "2468"}, headers=_auth(),
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["profile"]["id"] == "charlie"
+    assert created.json()["profile"]["has_pin"] is True
+    assert "2468" not in created.text
+    assert "pin" not in created.json()["profile"]
+
+    token, _ = store.create_device_token("charlie", "TV")
+    renamed = client.request(
+        "PATCH", "/api/v1/admin/profiles/charlie",
+        json={"display_name": "Charlie Renamed"}, headers=_auth(),
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["profile"]["display_name"] == "Charlie Renamed"
+    # Rename alone does not revoke a device.
+    assert store.resolve_device_token(token) is not None
+
+    changed = client.request(
+        "PUT", "/api/v1/admin/profiles/charlie/pin",
+        json={"pin": "1357"}, headers=_auth(),
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json() == {"ok": True, "profile_id": "charlie", "has_pin": True}
+    assert "1357" not in changed.text and "2468" not in changed.text
+    assert store.resolve_device_token(token) is None
+
+    cleared = client.request("DELETE", "/api/v1/admin/profiles/charlie/pin", headers=_auth())
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["has_pin"] is False
+    assert "1357" not in cleared.text
+
+    invalid = client.request(
+        "PUT", "/api/v1/admin/profiles/charlie/pin",
+        json={"pin": "not-a-pin-secret"}, headers=_auth(),
+    )
+    assert invalid.status_code == 400
+    assert "not-a-pin-secret" not in invalid.text
+    assert store.get_profile("charlie")["pin"] == ""
+
+
+def test_invalid_pin_requests_preserve_profile_and_devices(client, store):
+    created = client.post(
+        "/api/v1/admin/profiles",
+        json={"display_name": "Charlie", "pin": "2468"}, headers=_auth(),
+    )
+    assert created.status_code == 200, created.text
+    token, _ = store.create_device_token("charlie", "TV")
+    secret = "not-a-pin-secret"
+
+    for payload in ({"pin": secret}, {"pin": 1234}, {"pin": [secret]}):
+        response = client.request(
+            "PUT", "/api/v1/admin/profiles/charlie/pin",
+            json=payload, headers=_auth(),
+        )
+        assert response.status_code == 400, response.text
+        assert secret not in response.text
+        assert store.get_profile("charlie")["pin"] == "2468"
+        assert store.resolve_device_token(token) is not None
+
+    malformed = client.request(
+        "PUT", "/api/v1/admin/profiles/charlie/pin",
+        content='{"pin":"not-a-pin-secret"',
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+    assert malformed.status_code == 400, malformed.text
+    assert secret not in malformed.text
+    assert store.get_profile("charlie")["pin"] == "2468"
+    assert store.resolve_device_token(token) is not None
+
+
+def test_profile_delete_cascades_and_drops_caches(client, store):
+    created = client.post(
+        "/api/v1/admin/profiles",
+        json={"profile_id": "delete-me", "display_name": "Delete Me", "pin": "1234"},
+        headers=_auth(),
+    )
+    assert created.status_code == 200, created.text
+    child = ChildStore(store, "delete-me")
+    child.add_video("delvid12345", "Deleted video", "Deleted channel")
+    child.add_channel("Deleted channel", "allowed")
+    store.set_setting("delete-me:private_setting", "value")
+    token, _ = store.create_device_token("delete-me", "TV")
+    assert store.resolve_device_token(token) is not None
+    client.app.state.catalog_caches["delete-me"] = {"stale": True}
+    client.app.state.channel_caches["delete-me"] = {"updated_at": 123.0}
+    client.app.state.catalog_cache_times["delete-me"] = 123.0
+
+    response = client.request("DELETE", "/api/v1/admin/profiles/delete-me", headers=_auth())
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] is True
+    assert store.get_profile("delete-me") is None
+    assert store.get_video("delvid12345", profile_id="delete-me") is None
+    assert store.get_channels("allowed", profile_id="delete-me") == []
+    assert store.list_device_tokens(profile_id="delete-me") == []
+    assert store.get_setting("delete-me:private_setting", "") == ""
+    assert "delete-me" not in client.app.state.catalog_caches
+    assert "delete-me" not in client.app.state.channel_caches
+    assert "delete-me" not in client.app.state.catalog_cache_times
+
+
+def test_global_word_filters_and_cache_invalidation(client, store):
+    client.app.state.catalog_cache_times["default"] = 123.0
+    client.app.state.word_filter_cache = ["cached-pattern"]
+    response = client.post(
+        "/api/v1/admin/word-filters", json={"word": "Bad Word"}, headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] is True
+    assert response.json()["word_filters"] == ["bad word"]
+    assert client.app.state.catalog_cache_times["default"] == 0.0
+    assert client.app.state.word_filter_cache is None
+
+    duplicate = client.post(
+        "/api/v1/admin/word-filters", json={"word": "bad word"}, headers=_auth()
+    )
+    assert duplicate.status_code == 200
+    assert duplicate.json()["added"] is False
+    listed = client.get("/api/v1/admin/word-filters", headers=_auth())
+    assert listed.json()["word_filters"] == ["bad word"]
+    # The table is global; there is no profile-specific filter list.
+    assert store.get_word_filters() == ["bad word"]
+
+    removed = client.request(
+        "DELETE", "/api/v1/admin/word-filters", json={"word": "BAD WORD"}, headers=_auth()
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["word_filters"] == []
+    assert client.request(
+        "DELETE", "/api/v1/admin/word-filters/bad%20word", headers=_auth()
+    ).status_code == 404
+
+
+def test_profile_settings_writes_and_shorts_cache_invalidation(client, store, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache",
+        lambda state, profile_id="": calls.append(profile_id),
+    )
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/settings",
+        json={"shorts_enabled": True, "autoload_enabled": True}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["shorts_enabled"] is True
+    assert response.json()["autoload_enabled"] is True
+    child = ChildStore(store, "default")
+    assert child.get_setting("shorts_enabled") == "true"
+    assert child.get_setting("autoload_enabled") == "true"
+    assert calls == ["default"]
+
+    response = client.request(
+        "PATCH", "/api/v1/admin/profiles/default/settings",
+        json={"autoload_enabled": False}, headers=_auth(),
+    )
+    assert response.status_code == 200
+    assert response.json()["autoload_enabled"] is False
+    assert calls == ["default"]
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/settings",
+        json={"shorts_enabled": None}, headers=_auth(),
+    )
+    assert response.status_code == 200
+    assert child.get_setting("shorts_enabled") == ""
+
+
+def test_time_writes_distinguish_global_off_from_day_off(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("mon_daily_limit_minutes", "30")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": "off"}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_limit_minutes") == "0"
+    assert child.get_setting("mon_daily_limit_minutes") == "30"
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={"daily_limit_minutes": "off"}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("mon_daily_limit_minutes") == ""
+    assert child.get_setting("daily_limit_minutes") == "0"
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": 60, "schedule_start": "8am", "schedule_end": "8pm"},
+        headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_limit_minutes") == "60"
+    assert child.get_setting("edu_limit_minutes") == "0"
+    assert child.get_setting("fun_limit_minutes") == "0"
+    assert child.get_setting("schedule_start") == "08:00"
+    assert child.get_setting("schedule_end") == "20:00"
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={"edu_limit_minutes": 20}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("mon_edu_limit_minutes") == "20"
+    assert child.get_setting("mon_daily_limit_minutes") == "0"
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/tue",
+        json={"daily_limit_minutes": 0}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("tue_daily_limit_minutes") == ""
+
+    child.set_setting("mon_schedule_start", "07:00")
+    response = client.request(
+        "POST", "/api/v1/admin/profiles/default/time/mon",
+        json={"off": True}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("mon_schedule_start") == ""
+    assert child.get_setting("mon_edu_limit_minutes") == ""
+    assert child.get_setting("daily_limit_minutes") == "60"
+    assert child.get_setting("schedule_start") == "08:00"
+
+    # A body day is accepted too, and invalid equal schedules do not partially write.
+    response = client.request(
+        "POST", "/api/v1/admin/profiles/default/time",
+        json={"day": "tue", "schedule_start": "09:00", "schedule_end": "09:00"},
+        headers=_auth(),
+    )
+    assert response.status_code == 400
+    assert child.get_setting("tue_schedule_start") == ""
+
+
+def test_time_mode_switch_writes_explicit_zero_for_other_mode(client, store):
+    child = ChildStore(store, "default")
+    # Keep both global modes populated so an empty day override would expose
+    # the fallback bug rather than accidentally passing the test.
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("edu_limit_minutes", "20")
+    child.set_setting("fun_limit_minutes", "10")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={"daily_limit_minutes": 60, "edu_limit_minutes": "off"},
+        headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("mon_daily_limit_minutes") == "60"
+    assert child.get_setting("mon_edu_limit_minutes") == "0"
+    assert child.get_setting("mon_fun_limit_minutes") == "0"
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/tue",
+        json={"edu_limit_minutes": 20, "daily_limit_minutes": "off"},
+        headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("tue_daily_limit_minutes") == "0"
+    assert child.get_setting("tue_edu_limit_minutes") == "20"
+
+
+def test_admin_validation_rejects_coercions_without_writes(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("shorts_enabled", "false")
+    child.set_setting("daily_limit_minutes", "60")
+    checks = (
+        ("PUT", "/api/v1/admin/profiles/default/settings", {"shorts_enabled": 1}),
+        ("PUT", "/api/v1/admin/profiles/default/time", {"daily_limit_minutes": True}),
+        ("PUT", "/api/v1/admin/profiles/default/time", {"off": 1}),
+        ("POST", "/api/v1/admin/profiles/default/time/bonus", {"minutes": "30"}),
+    )
+    for method, path, payload in checks:
+        response = client.request(method, path, json=payload, headers=_auth())
+        assert response.status_code == 422, (method, path, response.text)
+    assert child.get_setting("shorts_enabled") == "false"
+    assert child.get_setting("daily_limit_minutes") == "60"
+    assert child.get_setting("schedule_start") == ""
+    assert child.get_setting("daily_bonus_minutes") == ""
+
+
+def test_global_invalidation_covers_catalogs_without_timestamps(client, store):
+    client.app.state.catalog_caches["bob"] = {"stale": True}
+    client.app.state.catalog_cache_times.pop("bob", None)
+    response = client.post(
+        "/api/v1/admin/word-filters", json={"word": "cache-test"}, headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert client.app.state.catalog_cache_times["bob"] == 0.0
+
+
+def test_bonus_accumulates_for_today_and_validates_input(client, store, monkeypatch):
+    monkeypatch.setattr(api_admin, "get_today_str", lambda _tz: "2026-12-30")
+    path = "/api/v1/admin/profiles/default/time/bonus"
+    first = client.post(path, json={"minutes": 30}, headers=_auth())
+    second = client.post(path, json={"bonus_minutes": 15}, headers=_auth())
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json()["bonus"] == {"date": "2026-12-30", "minutes": 45}
+    child = ChildStore(store, "default")
+    assert child.get_setting("daily_bonus_date") == "2026-12-30"
+    assert child.get_setting("daily_bonus_minutes") == "45"
+    assert client.post(path, json={"minutes": 0}, headers=_auth()).status_code == 400
+    assert client.post(path, json={"minutes": 481}, headers=_auth()).status_code == 400
+    assert child.get_setting("daily_bonus_minutes") == "45"
+
+
+def test_time_bonus_validation_does_not_partially_write(client, store, monkeypatch):
+    monkeypatch.setattr(api_admin, "get_today_str", lambda _tz: "2026-12-30")
+    child = ChildStore(store, "default")
+    child.set_setting("daily_bonus_date", "2026-12-30")
+    child.set_setting("daily_bonus_minutes", "not-a-number")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": 90, "schedule_start": "08:00", "bonus_minutes": 10},
+        headers=_auth(),
+    )
+    assert response.status_code == 400, response.text
+    assert child.get_setting("daily_limit_minutes") == ""
+    assert child.get_setting("schedule_start") == ""
+    assert child.get_setting("daily_bonus_minutes") == "not-a-number"
+
+
+def test_approved_video_list_search_and_pagination(client, store):
+    _add_video(store, "default", VID_APPROVED, status="approved", category="edu")
+    _add_video(store, "default", VID_PENDING)
+    _add_video(store, "bob", VID_BOB, status="approved")
+    child = ChildStore(store, "default")
+    for video_id, title in (("search123456", "Dinosaur Adventures"), ("search234567", "Cat Videos")):
+        child.add_video(video_id, title, "Search Channel")
+        store.update_status(video_id, "approved", profile_id="default")
+
+    response = client.get(
+        "/api/v1/admin/profiles/default/videos/approved", headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["total"] == 3
+    assert response.json()["count"] == 3
+    assert all(row["status"] == "approved" for row in response.json()["videos"])
+    assert all(row["profile_id"] == "default" for row in response.json()["videos"])
+
+    search = client.get(
+        "/api/v1/admin/profiles/default/videos/approved?q=dinosaur", headers=_auth()
+    )
+    assert search.status_code == 200, search.text
+    assert search.json()["total"] == 1
+    assert search.json()["videos"][0]["title"] == "Dinosaur Adventures"
+    page = client.get(
+        "/api/v1/admin/profiles/default/videos/approved?limit=1&offset=1", headers=_auth()
+    )
+    assert page.status_code == 200, page.text
+    assert page.json()["total"] == 3
+    assert page.json()["count"] == 1
+    assert page.json()["has_more"] is True
+    all_ids = [row["video_id"] for row in response.json()["videos"]]
+    assert [row["video_id"] for row in page.json()["videos"]] == all_ids[1:2]
+    second_page = client.get(
+        "/api/v1/admin/profiles/default/videos/approved?limit=2&offset=1",
+        headers=_auth(),
+    )
+    assert [row["video_id"] for row in second_page.json()["videos"]] == all_ids[1:3]
+    assert "pin" not in page.text and PIN not in page.text
+
+
+def test_channel_category_propagation_and_removal(client, store, monkeypatch):
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
+    )
+    child = ChildStore(store, "default")
+    child.add_channel("Allowed", "allowed", channel_id="UC1", handle="@allowed")
+    for video_id, channel_id in (("chanvid123456", "UC1"), ("chanvid234567", ""), ("chanvid345678", "UCother")):
+        child.add_video(video_id, video_id, "Allowed", channel_id=channel_id)
+        store.update_status(video_id, "approved", profile_id="default")
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/channels",
+        json={"name": "Allowed", "status": "allowed", "category": "edu"}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["videos_updated"] == 2
+    assert child.get_video("chanvid123456")["category"] == "edu"
+    assert child.get_video("chanvid234567")["category"] == "edu"
+    assert child.get_video("chanvid345678")["category"] is None
+
+    response = client.request(
+        "PATCH", "/api/v1/admin/profiles/default/channels/Allowed",
+        json={"category": "fun"}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["videos_updated"] == 2
+    assert child.get_video("chanvid123456")["category"] == "fun"
+
+    response = client.request(
+        "DELETE", "/api/v1/admin/profiles/default/channels/@allowed", headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted_videos"] == 2
+    assert child.get_video("chanvid123456") is None
+    assert child.get_video("chanvid234567") is None
+    assert child.get_video("chanvid345678") is not None
+    assert child.get_channels("allowed") == []
+
+
+def test_extended_routes_require_dedicated_bearer_auth(client, store):
+    child_token, _ = store.create_device_token("default", "TV")
+    checks = (
+        ("GET", "/api/v1/admin/word-filters", {}),
+        ("POST", "/api/v1/admin/profiles", {"json": {"display_name": "No Auth"}}),
+        ("GET", "/api/v1/admin/profiles/default/videos/approved", {}),
+        ("PUT", "/api/v1/admin/profiles/default/settings", {"json": {"shorts_enabled": True}}),
+    )
+    for method, path, kwargs in checks:
+        response = client.request(method, path, headers=_auth(child_token), **kwargs)
+        assert response.status_code == 401, (method, path, response.text)
+
+    # Body validation must not run before the embedded router's auth guard.
+    invalid_checks = (
+        ("PUT", "/api/v1/admin/profiles/default/settings", {"shorts_enabled": 1}),
+        ("PUT", "/api/v1/admin/profiles/default/time", {"daily_limit_minutes": True}),
+        ("POST", "/api/v1/admin/profiles/default/time/bonus", {"minutes": "30"}),
+        ("POST", "/api/v1/admin/word-filters", {"word": ""}),
+    )
+    for method, path, payload in invalid_checks:
+        response = client.request(
+            method, path, json=payload, headers=_auth(child_token)
+        )
+        assert response.status_code == 401, (method, path, response.text)
+
+    _cookie_login(client)
+    assert client.get("/api/v1/admin/word-filters").status_code == 401

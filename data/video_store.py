@@ -708,17 +708,19 @@ class VideoStore:
             return [dict(row) for row in cursor.fetchall()]
 
     def get_approved_page(self, page: int = 0, page_size: int = 24,
-                          profile_id: str = "default") -> tuple[list[dict], int]:
-        """Get a page of approved videos with total count for a profile."""
+                          profile_id: str = "default", offset: int | None = None
+                          ) -> tuple[list[dict], int]:
+        """Get approved videos with a total count, by page or absolute offset."""
         with self._lock:
             total = self.conn.execute(
                 "SELECT COUNT(*) FROM videos WHERE status = 'approved' AND profile_id = ?",
                 (profile_id,),
             ).fetchone()[0]
+            row_offset = page * page_size if offset is None else max(0, offset)
             cursor = self.conn.execute(
                 "SELECT * FROM videos WHERE status = 'approved' AND profile_id = ? "
-                "ORDER BY requested_at DESC LIMIT ? OFFSET ?",
-                (profile_id, page_size, page * page_size),
+                "ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?",
+                (profile_id, page_size, row_offset),
             )
             return [dict(row) for row in cursor.fetchall()], total
 
@@ -734,15 +736,26 @@ class VideoStore:
 
     def search_approved(self, query: str, limit: int = 50, profile_id: str = "default") -> list[dict]:
         """Search approved videos by title or channel name for a profile."""
+        rows, _total = self.search_approved_page(query, limit=limit, profile_id=profile_id)
+        return rows
+
+    def search_approved_page(self, query: str, limit: int = 50, offset: int = 0,
+                             profile_id: str = "default") -> tuple[list[dict], int]:
+        """Search approved videos with a stable page and total match count."""
         pattern = f"%{query}%"
         with self._lock:
+            total = self.conn.execute(
+                "SELECT COUNT(*) FROM videos WHERE status = 'approved' AND profile_id = ? "
+                "AND (title LIKE ? COLLATE NOCASE OR channel_name LIKE ? COLLATE NOCASE)",
+                (profile_id, pattern, pattern),
+            ).fetchone()[0]
             cursor = self.conn.execute(
                 "SELECT * FROM videos WHERE status = 'approved' AND profile_id = ? "
                 "AND (title LIKE ? COLLATE NOCASE OR channel_name LIKE ? COLLATE NOCASE) "
-                "ORDER BY requested_at DESC LIMIT ?",
-                (profile_id, pattern, pattern, limit),
+                "ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?",
+                (profile_id, pattern, pattern, limit, max(0, offset)),
             )
-            return [dict(row) for row in cursor.fetchall()]
+            return [dict(row) for row in cursor.fetchall()], total
 
     def get_active_videos(self, limit: int = 50, profile_id: str = "default") -> list[dict]:
         """Get approved non-Short videos that are still active for a profile."""
@@ -925,18 +938,20 @@ class VideoStore:
                     "UPDATE videos SET category = ? WHERE channel_id = ? AND profile_id = ?",
                     (category, channel_id, profile_id),
                 )
-                self.conn.execute(
+                extra = self.conn.execute(
                     "UPDATE videos SET category = ? WHERE channel_name = ? COLLATE NOCASE "
                     "AND (channel_id IS NULL OR channel_id = '') AND profile_id = ?",
                     (category, channel_name, profile_id),
                 )
+                updated = cursor.rowcount + extra.rowcount
             else:
                 cursor = self.conn.execute(
                     "UPDATE videos SET category = ? WHERE channel_name = ? COLLATE NOCASE AND profile_id = ?",
                     (category, channel_name, profile_id),
                 )
+                updated = cursor.rowcount
             self.conn.commit()
-            return cursor.rowcount
+            return updated
 
     def get_channel_category(self, channel_name: str, profile_id: str = "default") -> Optional[str]:
         """Get a channel's assigned category for a profile."""
