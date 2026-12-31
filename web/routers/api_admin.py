@@ -47,6 +47,7 @@ it never falls back to a child cookie or child device token.
 
 import inspect
 import re
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Query, Request
@@ -55,6 +56,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from data.child_store import ChildStore
+from data.starter_channels import load_starter_channels
 from utils import DAY_NAMES, get_bonus_minutes, get_today_str, parse_time_input
 from version import __version__
 from web.cache import invalidate_catalog_cache, invalidate_channel_cache
@@ -200,6 +202,8 @@ class AdminRoute(APIRoute):
 router = APIRouter(
     prefix="/api/v1/admin", tags=["admin"], route_class=AdminRoute
 )
+
+_STARTER_CHANNELS_PATH = Path(__file__).resolve().parents[2] / "starter-channels.yaml"
 
 
 async def _json_object(request: Request) -> dict | None:
@@ -715,6 +719,118 @@ async def admin_snapshot(request: Request):
         },
         "profiles": profiles,
         "pending_requests": global_pending,
+    }
+
+
+@router.get("/starter-channels")
+async def admin_starter_channels(request: Request):
+    """List the YAML-backed starter catalog for trusted admin clients."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    return {"ok": True, "channels": load_starter_channels(_STARTER_CHANNELS_PATH)}
+
+
+@router.post("/profiles/{profile_id}/starter-channels")
+async def admin_starter_import(request: Request, profile_id: str):
+    """Import one catalog channel after canonical YouTube resolution."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    body = await _json_object(request)
+    if body is None:
+        return _error("invalid_json")
+    handle = body.get("handle")
+    if not isinstance(handle, str) or not handle.strip():
+        return _error("invalid_handle")
+    handle = handle.strip()
+    starter = next(
+        (
+            channel for channel in load_starter_channels(_STARTER_CHANNELS_PATH)
+            if channel.get("handle", "").casefold() == handle.casefold()
+        ),
+        None,
+    )
+    if starter is None:
+        return _error("starter_not_found", 404)
+
+    requested_handle = handle.casefold()
+    channels = _channels(store)
+    if any(
+        channel["status"] == "blocked"
+        and channel["handle"].casefold() == requested_handle
+        for channel in channels
+    ):
+        return _error("channel_blocked", 409)
+    existing_allowed = [
+        channel for channel in channels
+        if channel["status"] == "allowed"
+        and channel["handle"].casefold() == requested_handle
+        and all(channel.get(key) for key in ("name", "channel_id", "handle"))
+    ]
+    if len(existing_allowed) == 1:
+        return {
+            "ok": True,
+            "profile_id": profile_id,
+            "imported": False,
+            "already_imported": True,
+            "channel": existing_allowed[0],
+        }
+
+    from youtube.extractor import resolve_channel_handle
+
+    try:
+        info = await resolve_channel_handle(starter["handle"])
+    except Exception:
+        return _error("starter_resolution_failed", 502)
+    if not isinstance(info, dict):
+        return _error("starter_resolution_failed", 502)
+    metadata = [info.get(key) for key in ("channel_name", "channel_id", "handle")]
+    if any(not isinstance(value, str) or not value.strip() for value in metadata):
+        return _error("starter_resolution_failed", 502)
+    name, channel_id, canonical_handle = (value.strip() for value in metadata)
+    if re.fullmatch(r"@[\w.-]+", canonical_handle) is None:
+        return _error("starter_resolution_failed", 502)
+    resolved_id = channel_id.casefold()
+    resolved_handle = canonical_handle.casefold()
+    resolved_name = name.casefold()
+    if any(
+        channel["status"] == "blocked" and (
+            (channel["channel_id"] and channel["channel_id"].casefold() == resolved_id)
+            or channel["handle"].casefold() == resolved_handle
+            or channel["name"].casefold() == resolved_name
+        )
+        for channel in channels
+    ):
+        return _error("channel_blocked", 409)
+    if any(
+        channel["status"] == "allowed"
+        and channel["name"].casefold() == resolved_name
+        and channel["channel_id"].casefold() != resolved_id
+        for channel in channels
+    ):
+        return _error("channel_conflict", 409)
+    store.add_channel(
+        name,
+        "allowed",
+        channel_id=channel_id,
+        handle=canonical_handle,
+        category=starter.get("category"),
+    )
+    _invalidate_channel(request.app.state, profile_id)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "imported": True,
+        "already_imported": False,
+        "channel": {
+            "name": name,
+            "status": "allowed",
+            "channel_id": channel_id,
+            "handle": canonical_handle,
+            "category": starter.get("category") or "",
+        },
     }
 
 
