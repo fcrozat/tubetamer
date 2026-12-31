@@ -474,6 +474,100 @@ def test_profile_crud_pin_is_write_only_and_revokes_devices(client, store):
     assert store.get_profile("charlie")["pin"] == ""
 
 
+def test_pin_routes_set_and_clear_revoke_devices_without_leaking(client, store):
+    path = "/api/v1/admin/profiles/default/pin"
+    other_token, _ = store.create_device_token("bob", "Other TV")
+
+    for method, secret in (("PUT", "2468"), ("POST", "1357")):
+        token, _ = store.create_device_token("default", "TV")
+        response = client.request(
+            method, path, json={"pin": secret}, headers=_auth()
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "ok": True, "profile_id": "default", "has_pin": True,
+        }
+        assert "pin" not in response.json()
+        assert secret not in response.text
+        assert store.get_profile("default")["pin"] == secret
+        assert store.resolve_device_token(token) is None
+        assert store.resolve_device_token(other_token) is not None
+
+    token, _ = store.create_device_token("default", "TV")
+    cleared = client.request("DELETE", path, headers=_auth())
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json() == {
+        "ok": True, "profile_id": "default", "has_pin": False,
+    }
+    assert "pin" not in cleared.json()
+    assert "1357" not in cleared.text
+    assert store.get_profile("default")["pin"] == ""
+    assert store.resolve_device_token(token) is None
+    assert store.resolve_device_token(other_token) is not None
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (
+        ("PATCH", "/api/v1/admin/profiles/default"),
+        ("POST", "/api/v1/admin/profiles/default/rename"),
+    ),
+)
+def test_profile_update_pin_paths_keep_write_only_and_revoke(
+    client, store, method, path
+):
+    for secret, has_pin in (("2468", True), ("", False)):
+        token, _ = store.create_device_token("default", "TV")
+        response = client.request(
+            method,
+            path,
+            json={"display_name": "Alice Renamed", "pin": secret},
+            headers=_auth(),
+        )
+        assert response.status_code == 200, response.text
+        profile = response.json()["profile"]
+        assert profile["has_pin"] is has_pin
+        assert "pin" not in profile
+        if secret:
+            assert secret not in response.text
+        assert store.get_profile("default")["pin"] == secret
+        assert store.resolve_device_token(token) is None
+
+    # A rename without a PIN is not a PIN change and must not sign devices out.
+    token, _ = store.create_device_token("default", "TV")
+    renamed = client.request(
+        method,
+        path,
+        json={"display_name": "Alice Final"},
+        headers=_auth(),
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert "pin" not in renamed.json()["profile"]
+    assert store.resolve_device_token(token) is not None
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (
+        ("POST", "/api/v1/admin/profiles/default/pin"),
+        ("PATCH", "/api/v1/admin/profiles/default"),
+        ("POST", "/api/v1/admin/profiles/default/rename"),
+    ),
+)
+def test_pin_validation_errors_do_not_echo_secrets(
+    client, store, method, path
+):
+    token, _ = store.create_device_token("default", "TV")
+    secret = "not-a-pin-secret"
+    response = client.request(
+        method, path, json={"pin": secret}, headers=_auth()
+    )
+    assert response.status_code == 400, response.text
+    assert secret not in response.text
+    assert store.get_profile("default")["pin"] == PIN
+    assert store.resolve_device_token(token) is not None
+
+
 def test_invalid_pin_requests_preserve_profile_and_devices(client, store):
     created = client.post(
         "/api/v1/admin/profiles",

@@ -519,37 +519,41 @@ async def admin_delete_profile(request: Request, profile_id: str):
     return {"ok": True, "profile_id": profile_id, "deleted": True}
 
 
-async def _update_pin(request: Request, profile_id: str, clear: bool = False):
+@router.put("/profiles/{profile_id}/pin")
+@router.post("/profiles/{profile_id}/pin")
+async def admin_set_pin(request: Request, profile_id: str):
+    """Set a profile PIN without returning or reflecting its value."""
     if not _admin_authorized(request):
         return _unauthorized()
     _store, error = _profile_context(request, profile_id)
     if error is not None:
         return error
-    if clear:
-        new_pin = ""
-    else:
-        body = await _json_object(request)
-        if body is None or "pin" not in body:
-            return _error("invalid_pin")
-        new_pin = body["pin"]
-        if not _valid_pin(new_pin):
-            # In particular, do not reflect an invalid PIN in a 422 response.
-            return _error("invalid_pin")
-        new_pin = new_pin or ""
+    body = await _json_object(request)
+    if body is None or "pin" not in body:
+        return _error("invalid_pin")
+    new_pin = body["pin"]
+    if not _valid_pin(new_pin):
+        # In particular, do not reflect an invalid PIN in a 422 response.
+        return _error("invalid_pin")
+    new_pin = new_pin or ""
+    # Supplying a PIN also revokes the profile's live device tokens.
     if not request.app.state.video_store.update_profile(profile_id, pin=new_pin):
         return _error("profile_not_found", 404)
     return {"ok": True, "profile_id": profile_id, "has_pin": bool(new_pin)}
 
 
-@router.put("/profiles/{profile_id}/pin")
-@router.post("/profiles/{profile_id}/pin")
-async def admin_set_pin(request: Request, profile_id: str):
-    return await _update_pin(request, profile_id)
-
-
 @router.delete("/profiles/{profile_id}/pin")
 async def admin_clear_pin(request: Request, profile_id: str):
-    return await _update_pin(request, profile_id, clear=True)
+    """Clear a profile PIN and revoke its live device tokens."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    _store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    # An explicit empty PIN is a write, so update_profile revokes devices too.
+    if not request.app.state.video_store.update_profile(profile_id, pin=""):
+        return _error("profile_not_found", 404)
+    return {"ok": True, "profile_id": profile_id, "has_pin": False}
 
 
 def _timezone(request: Request) -> str:
