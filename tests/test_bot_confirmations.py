@@ -432,6 +432,34 @@ def test_unsafe_profile_ids_use_resolvable_callback_references(tmp_path, profile
         store.close()
 
 
+@pytest.mark.parametrize("mode", ["simple", "category"])
+def test_switch_confirm_supports_profile_ids_containing_colons(tmp_path, mode):
+    bot, store = _make_bot(tmp_path, locale="en")
+    profile_id = "kid:with:colon"
+    try:
+        store.create_profile(profile_id, "Unsafe ID")
+        cs = bot._child_store(profile_id)
+        reference = bot._profile_callback_value(profile_id)
+        if mode == "simple":
+            cs.set_setting("edu_limit_minutes", "20")
+            data = f"switch_confirm:{reference}:simple:60"
+        else:
+            cs.set_setting("daily_limit_minutes", "60")
+            data = f"switch_confirm:{reference}:category:edu:20"
+
+        update = _dispatch(bot, data)
+
+        assert update.callback_query.edits
+        if mode == "simple":
+            assert cs.get_setting("daily_limit_minutes") == "60"
+            assert cs.get_setting("edu_limit_minutes") == "0"
+        else:
+            assert cs.get_setting("daily_limit_minutes") == "0"
+            assert cs.get_setting("edu_limit_minutes") == "20"
+    finally:
+        store.close()
+
+
 def test_video_action_callbacks_fit_and_resolve_long_profile_ids(tmp_path):
     bot, store = _make_bot(tmp_path, locale="en")
     profile_id = "p" * 50

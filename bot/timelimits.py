@@ -1271,22 +1271,23 @@ class TimeLimitMixin:
             await _edit_msg(query, self.tr("Keeping current settings."))
             return
 
-        parts = choice.split(":")
-        # Format: {pid}:simple:{minutes} or {pid}:category:{cat}:{minutes}
-        if len(parts) >= 3 and parts[1] == "simple" and parts[2].isdecimal():
-            pid = parts[0]
+        # Format: {pid}:simple:{minutes} or {pid}:category:{cat}:{minutes}.
+        # Parse from the right: profile IDs may themselves contain colons.
+        simple_parts = choice.rsplit(":", 2)
+        if len(simple_parts) == 3 and simple_parts[1] == "simple" and simple_parts[2].isdecimal():
+            pid, _, minutes = simple_parts
             ws = self._child_store(pid)
-            minutes = int(parts[2])
-            ws.set_setting("daily_limit_minutes", str(minutes))
+            ws.set_setting("daily_limit_minutes", minutes)
             self._auto_clear_mode("simple", store=ws)
             text = _md(self.tr("✓ Switched to simple limit: {minutes} min/day", minutes=minutes))
             await _edit_msg(query, text)
-        elif len(parts) >= 4 and parts[1] == "category" and parts[3].isdecimal():
-            pid = parts[0]
+            return
+
+        category_parts = choice.rsplit(":", 3)
+        if len(category_parts) == 4 and category_parts[1] == "category" and category_parts[3].isdecimal():
+            pid, _, category, minutes = category_parts
             ws = self._child_store(pid)
-            category = parts[2]
-            minutes = int(parts[3])
-            ws.set_setting(f"{category}_limit_minutes", str(minutes))
+            ws.set_setting(f"{category}_limit_minutes", minutes)
             self._auto_clear_mode("category", store=ws)
             cat_label = self.cat_label(category)
             other = "fun" if category == "edu" else "edu"
