@@ -113,6 +113,54 @@ def test_admin_auth_and_no_cookie_fallback(client, store):
     assert client.get("/api/v1/admin/snapshot", headers=_auth()).status_code == 200
 
 
+def test_admin_401_retains_security_headers(client):
+    authorized = client.get("/api/v1/admin/snapshot", headers=_auth())
+    assert authorized.status_code == 200, authorized.text
+
+    for headers in ({}, _auth("wrong")):
+        response = client.get("/api/v1/admin/snapshot", headers=headers)
+        assert response.status_code == 401, response.text
+        for name in (
+            "x-content-type-options",
+            "x-frame-options",
+            "referrer-policy",
+            "content-security-policy",
+        ):
+            assert authorized.headers[name]
+            assert response.headers.get(name) == authorized.headers[name], name
+
+
+def test_admin_auth_never_resolves_child_tokens(client, store, monkeypatch):
+    child_token, _ = store.create_device_token("default", "TV")
+    original_resolve = store.resolve_device_token
+    resolved = []
+
+    def tracking_resolve(token):
+        resolved.append(token)
+        return original_resolve(token)
+
+    monkeypatch.setattr(store, "resolve_device_token", tracking_resolve)
+    _cookie_login(client)
+    for headers in ({}, _auth("wrong"), _auth(child_token)):
+        assert client.get("/api/v1/admin/snapshot", headers=headers).status_code == 401
+    assert client.get("/api/v1/admin/snapshot", headers=_auth()).status_code == 200
+    assert resolved == []
+
+
+def test_embedded_admin_401_has_security_headers(store):
+    app = FastAPI()
+    app.state.homeassistant_config = HomeAssistantConfig(admin_token=ADMIN_TOKEN)
+    app.include_router(admin_router)
+    client = AppClient(app, raise_server_exceptions=False)
+
+    response = client.get("/api/v1/admin/snapshot")
+    assert response.status_code == 401, response.text
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert "default-src 'self'" in response.headers["content-security-policy"]
+
+
 def test_admin_token_is_not_a_child_credential(client, store):
     child_token, _ = store.create_device_token("default", "TV")
     assert client.get("/api/v1/me", headers=_auth(child_token)).status_code == 200

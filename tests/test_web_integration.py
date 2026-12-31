@@ -25,7 +25,7 @@ from data.video_store import VideoStore
 from data.child_store import ChildStore
 from web.shared import templates, limiter, static_dir, register_filters, _rate_limit_key
 from web.cache import init_app_state, get_profile_cache
-from web.middleware import PinAuthMiddleware
+from web.middleware import PinAuthMiddleware, SecurityHeadersMiddleware
 from web.routers.auth import router as auth_router
 from web.routers.pages import router as pages_router
 from web.routers.pwa import router as pwa_router
@@ -131,7 +131,9 @@ def _create_test_app(store: VideoStore, pin: str = "1234") -> FastAPI:
     state.extractor = _mock_extractor()
     init_app_state(state)
 
-    # Middleware (order matters — last added = first executed)
+    # Middleware (order matters — last added = first executed). Match production
+    # so early authentication responses exercise the same security-header path.
+    test_app.add_middleware(SecurityHeadersMiddleware)
     if pin:
         test_app.add_middleware(PinAuthMiddleware, pin=pin)
     test_app.add_middleware(SessionMiddleware, secret_key="test-secret", max_age=3600)
