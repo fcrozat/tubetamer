@@ -48,6 +48,13 @@ def test_revoke_button_revokes_and_refreshes(tmp_path):
 
         async def _run():
             await bot._cb_device_revoke(query, token_id)
+            markup = query.edits[-1]["reply_markup"]
+            confirm_data = next(
+                button.callback_data
+                for row in markup.inline_keyboard for button in row
+                if button.callback_data.endswith(":confirm")
+            )
+            await bot._cb_confirmation(query, confirm_data.split(":")[1], "confirm")
             await asyncio.sleep(0)
 
         asyncio.run(_run())

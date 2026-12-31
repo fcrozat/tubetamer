@@ -541,15 +541,13 @@ class CommandsMixin:
         if video['status'] != 'approved':
             await update.effective_message.reply_text(self.tr("Already {status} — no change needed.", status=self.tr(video["status"])))
             return
-        cs = self._child_store(found_profile["id"])
-        logger.info("Telegram /revoke on %s (profile=%s, user=%s)", video_id, found_profile["id"], update.effective_user.id)
-        cs.update_status(video_id, "denied")
-        if self.on_video_change:
-            self.on_video_change()
-        if self.on_video_revoke and not self.video_store.find_video_approved_for_others(video_id, found_profile["id"]):
-            spawn(self.on_video_revoke(video_id))
+        token = self._new_confirmation(
+            update.effective_chat.id, "video_revoke",
+            ("revoke", found_profile["id"], video_id, True),
+        )
+        prompt = self.tr("Revoke approval for **{title}**?", title=_esc(video["title"]))
         await update.effective_message.reply_text(
-            _md(self.tr("Approval removed: {title}\nThe video is no longer watchable.", title=_esc(video["title"]))), parse_mode=MD2,
+            _md(prompt), parse_mode=MD2, reply_markup=self._confirmation_keyboard(token),
         )
 
     # --- /watch command ---
@@ -630,7 +628,31 @@ class CommandsMixin:
         await update.effective_message.reply_text(text, parse_mode=MD2, reply_markup=markup)
 
     async def _cb_device_revoke(self, query, token_id: int) -> None:
-        """Revoke one device token, then refresh the list in place."""
+        """Ask for confirmation before revoking one device token."""
+        device = next(
+            (d for d in self.video_store.list_device_tokens() if d["id"] == token_id),
+            None,
+        )
+        if device is None:
+            _answer_bg(query, self.tr("Already revoked."))
+            text, markup = self._render_devices()
+            await _edit_msg(query, text, markup)
+            return
+        names = {p["id"]: p["display_name"] for p in self.video_store.get_profiles()}
+        device_name = device.get("device_name") or self.tr("Unnamed device")
+        child = names.get(device["profile_id"], device["profile_id"])
+        token = self._new_confirmation(
+            query.message.chat_id, "device_revoke", (token_id,),
+        )
+        prompt = self.tr(
+            "Revoke device **{device}** ({child})?",
+            device=_esc(device_name),
+            child=_esc(child),
+        )
+        await _edit_msg(query, _md(prompt), self._confirmation_keyboard(token))
+
+    async def _apply_device_revoke(self, query, token_id: int) -> None:
+        """Revoke one confirmed device token, then refresh the list in place."""
         if self.video_store.revoke_device_token_by_id(token_id):
             _answer_bg(query, self.tr("Device revoked."))
         else:
