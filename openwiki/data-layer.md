@@ -50,7 +50,8 @@ Indexes cover `watch_log(watched_at)`, `watch_log(video_id)`, `search_log(search
 There is no migration framework. Older databases are upgraded in place at startup:
 
 - `_add_column_if_missing(table, column, type)` adds columns introduced later (for example `channel_id`, `handle`, `category`, `is_short`, `profile_id`, `avatar_icon`, `avatar_color`, `yt_view_count`, `resume_seconds`, `download_status`). It only accepts table and column names from the `_ALLOWED_TABLES` and `_ALLOWED_COLUMNS` allow-lists, since names cannot be bound as SQL parameters.
-- `_migrate_profile_id()` moves pre-multi-child data to the `default` profile and, when needed, rebuilds `videos` through `_rebuild_videos_table()` so the unique key includes `profile_id`.
+- `_migrate_profile_id()` moves pre-multi-child data to the `default` profile and, when needed, rebuilds `videos` and `channels` through `_rebuild_videos_table()` and `_rebuild_channels_table()` so their unique keys include `profile_id`.
+- Both rebuilds preserve each table's `sqlite_sequence` high-water mark in the same transaction, preventing deleted row IDs from being reused.
 
 ### Method groups
 

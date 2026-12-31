@@ -5,7 +5,7 @@ description: Native Android apps under android-tv/ (shared core module, TV app, 
 tags: [android-tv, android, kotlin, client, api-v1, player, ci]
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-22T18:23:13.541Z
+    at: 2026-12-31T14:08:15.645Z
 sources:
   - id: openwiki-source-18058d84d84929bd61eb1d92
     resource: repo://.github/workflows/android-tv.yaml
@@ -58,7 +58,7 @@ Thumbnails under `/thumb/...` need authentication. The image loader therefore us
 
 ## API client
 
-`TubeTamerApi` wraps each endpoint and returns an `ApiResult`. Some non-2xx statuses carry a meaningful body and come back as `Ok`: `play` accepts 403, 404 and 409, and `heartbeat` accepts 403. This lets the UI show a specific reason, such as time up or outside schedule. Home rows and channel pages are fetched with `catalog` in pages of 24.
+`TubeTamerApi` wraps each endpoint and returns an `ApiResult`. The bearer token is the child/native device token issued by `/api/v1/auth/login`; the dedicated `/api/v1/admin` credential is not an Android client credential. Some non-2xx statuses carry a meaningful body and come back as `Ok`: `play` accepts 403, 404 and 409, and `heartbeat` accepts 403. This lets the UI show a specific reason, such as time up or outside schedule. Home rows and channel pages are fetched with `catalog` in pages of 24.
 
 ## Player behaviour
 

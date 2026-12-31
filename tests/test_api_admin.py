@@ -1187,6 +1187,32 @@ def test_time_null_limit_with_positive_category_preserves_clear(client, store, d
         assert "daily_limit_minutes" not in response.json()["settings"]
 
 
+def test_time_null_category_with_positive_flat_rejects_fallback_conflict(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("edu_limit_minutes", "20")
+    child.set_setting("fun_limit_minutes", "10")
+    child.set_setting("mon_daily_limit_minutes", "30")
+    child.set_setting("mon_edu_limit_minutes", "5")
+    child.set_setting("mon_fun_limit_minutes", "7")
+    keys = (
+        "mon_daily_limit_minutes",
+        "mon_edu_limit_minutes",
+        "mon_fun_limit_minutes",
+    )
+    before = {key: child.get_setting(key, "") for key in keys}
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={"daily_limit_minutes": 60, "edu_limit_minutes": None},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "conflicting_limits"}
+    assert {key: child.get_setting(key, "") for key in keys} == before
+
+
 def test_day_null_clears_limit_and_schedule_and_reads_fallback(client, store):
     child = ChildStore(store, "default")
     child.set_setting("daily_limit_minutes", "60")

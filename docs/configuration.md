@@ -80,6 +80,8 @@ updates, global word filters, Shorts/autoload settings, time limits/schedules/da
 overrides/bonus, approved-video search/pagination, and channel category/removal.
 JSON write bodies use `null` to clear a per-profile settings override; time
 limits accept minutes or `off`, and day-level `off` clears that day's overrides.
+A day write combining a positive flat limit with a `null` category whose global
+fallback is positive is rejected as `conflicting_limits` before any write.
 See `web/routers/api_admin.py` for the exact route and payload contract. The HA
 integration itself remains an MVP and does not yet call every extended route.
 
