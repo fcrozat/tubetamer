@@ -87,6 +87,14 @@ Approved-video reads use `GET /api/v1/admin/profiles/{profile_id}/videos/approve
 `GET /api/v1/admin/profiles/{profile_id}/approved-videos` is a supported alias
 with the same `q`, `limit`, and `offset` parameters and response contract.
 
+Word-filter administration uses `/api/v1/admin/word-filters` as the canonical
+path. The corresponding `/api/v1/admin/filters` paths are supported aliases,
+not deprecated routes. `GET` and `POST` list/add on either collection path;
+removal is available as `DELETE` with a JSON `word` body, `DELETE .../{word}`,
+or `POST .../remove` on either path family. Every form requires the dedicated
+admin bearer token. Successful add/remove operations invalidate the word-filter
+and catalog caches.
+
 ### Android TV app
 
 The TV app needs no extra setting, but it only plays videos the server has downloaded: turn on `local_playback.enabled`, otherwise the TV shows "Local playback is off on the server". Each TV signs in with the child's profile and PIN and gets its own token; list or revoke TVs with `/devices` in Telegram. To install the app from the server, put the APK at `web.tv_apk` (default `db/tubetamer.apk`); it is then downloadable at `/app/tubetamer.apk`. See [Android TV app](android-tv.md).

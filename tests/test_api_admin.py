@@ -711,6 +711,98 @@ def test_global_word_filters_and_cache_invalidation(client, store):
     ).status_code == 404
 
 
+def test_word_filter_route_contract_is_documented(app):
+    paths = app.openapi()["paths"]
+    operations = (
+        ("get", "/api/v1/admin/word-filters", "/api/v1/admin/filters"),
+        ("post", "/api/v1/admin/word-filters", "/api/v1/admin/filters"),
+        ("delete", "/api/v1/admin/word-filters", "/api/v1/admin/filters"),
+        ("delete", "/api/v1/admin/word-filters/{word}", "/api/v1/admin/filters/{word}"),
+        ("post", "/api/v1/admin/word-filters/remove", "/api/v1/admin/filters/remove"),
+    )
+    for method, canonical, alias in operations:
+        for path in (canonical, alias):
+            operation = paths.get(path, {}).get(method, {})
+            description = operation.get("description") or ""
+            assert "supported alias" in description, (method, path, description)
+            assert "/word-filters" in description
+            assert "/filters" in description
+
+
+@pytest.mark.parametrize("base", ("word-filters", "filters"))
+@pytest.mark.parametrize("remove_style", ("body", "path", "action"))
+def test_word_filter_operations_and_cache_invalidation(client, store, base, remove_style):
+    prefix = f"/api/v1/admin/{base}"
+    state = client.app.state
+    state.catalog_cache_times["default"] = 123.0
+    state.word_filter_cache = ["cached-pattern"]
+
+    listed = client.get(prefix, headers=_auth())
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["word_filters"] == []
+
+    added = client.post(prefix, json={"word": "Bad Word"}, headers=_auth())
+    assert added.status_code == 200, added.text
+    assert added.json()["added"] is True
+    assert added.json()["word_filters"] == ["bad word"]
+    assert store.get_word_filters() == ["bad word"]
+    assert state.catalog_cache_times["default"] == 0.0
+    assert state.word_filter_cache is None
+
+    listed = client.get(prefix, headers=_auth())
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["word_filters"] == ["bad word"]
+
+    state.catalog_cache_times["default"] = 123.0
+    state.word_filter_cache = ["cached-pattern"]
+    if remove_style == "body":
+        removed = client.request(
+            "DELETE", prefix, json={"word": "BAD WORD"}, headers=_auth()
+        )
+    elif remove_style == "path":
+        removed = client.request(
+            "DELETE", f"{prefix}/bad%20word", headers=_auth()
+        )
+    else:
+        removed = client.post(
+            f"{prefix}/remove", json={"word": "BAD WORD"}, headers=_auth()
+        )
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["removed"] is True
+    assert removed.json()["word_filters"] == []
+    assert store.get_word_filters() == []
+    assert state.catalog_cache_times["default"] == 0.0
+    assert state.word_filter_cache is None
+
+
+def test_all_word_filter_routes_require_dedicated_auth(client, store):
+    child_token, _ = store.create_device_token("default", "TV")
+    checks = (
+        ("GET", "/api/v1/admin/word-filters", None),
+        ("POST", "/api/v1/admin/word-filters", {"word": "blocked"}),
+        ("DELETE", "/api/v1/admin/word-filters", {"word": "blocked"}),
+        ("DELETE", "/api/v1/admin/word-filters/blocked", None),
+        ("POST", "/api/v1/admin/word-filters/remove", {"word": "blocked"}),
+        ("GET", "/api/v1/admin/filters", None),
+        ("POST", "/api/v1/admin/filters", {"word": "blocked"}),
+        ("DELETE", "/api/v1/admin/filters", {"word": "blocked"}),
+        ("DELETE", "/api/v1/admin/filters/blocked", None),
+        ("POST", "/api/v1/admin/filters/remove", {"word": "blocked"}),
+    )
+    for method, path, body in checks:
+        kwargs = {"json": body} if body is not None else {}
+        for headers in ({}, _auth(child_token)):
+            response = client.request(method, path, headers=headers, **kwargs)
+            assert response.status_code == 401, (method, path, response.text)
+
+    _cookie_login(client)
+    for method, path, body in checks:
+        kwargs = {"json": body} if body is not None else {}
+        response = client.request(method, path, **kwargs)
+        assert response.status_code == 401, (method, path, response.text)
+    assert store.get_word_filters() == []
+
+
 def test_profile_settings_writes_and_shorts_cache_invalidation(client, store, monkeypatch):
     calls = []
     monkeypatch.setattr(
