@@ -456,6 +456,23 @@ class TestVideoStoreWatchTracking:
         assert total == 3
         assert [video["video_id"] for video in page] == ["pagedhist1"]
 
+    def test_watch_history_pages_have_stable_equal_timestamp_order(self, video_store):
+        video_ids = ["tiehist0001", "tiehist0002", "tiehist0003"]
+        for video_id in video_ids:
+            video_store.add_video(video_id, video_id, "Ch")
+            video_store.update_status(video_id, "approved")
+            video_store.record_view(video_id)
+        video_store.conn.execute(
+            "UPDATE videos SET last_viewed_at = datetime('now'), requested_at = datetime('now')"
+        )
+        video_store.conn.commit()
+
+        first, first_total = video_store.get_watch_history_page(limit=2)
+        second, second_total = video_store.get_watch_history_page(limit=2, offset=2)
+
+        assert first_total == second_total == 3
+        assert [row["video_id"] for row in first + second] == list(reversed(video_ids))
+
 
 class TestVideoStoreSearch:
     def test_update_playback_position(self, video_store):
@@ -473,6 +490,18 @@ class TestVideoStoreSearch:
         searches = video_store.get_recent_searches(days=7)
         assert len(searches) == 2
         assert searches[0]["query"] == "cats"  # Most recent first
+
+    def test_recent_search_pages_have_stable_equal_timestamp_order(self, video_store):
+        for query in ("first", "second", "third"):
+            video_store.record_search(query, 1)
+        video_store.conn.execute("UPDATE search_log SET searched_at = datetime('now')")
+        video_store.conn.commit()
+
+        first, first_total = video_store.get_recent_searches_page(limit=2)
+        second, second_total = video_store.get_recent_searches_page(limit=2, offset=2)
+
+        assert first_total == second_total == 3
+        assert [row["query"] for row in first + second] == ["third", "second", "first"]
 
 
 class TestVideoStoreWordFilters:
