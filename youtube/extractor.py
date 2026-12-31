@@ -162,8 +162,12 @@ async def search(query: str, max_results: int = 10, lang: str | None = None) -> 
         return []
 
 async def resolve_channel_handle(handle: str) -> Optional[dict]:
-    """Resolve a @handle to channel name, ID, and handle. Returns dict or None."""
-    clean = handle.lstrip("@")
+    """Resolve a @handle, or a legacy display name by exact-name search."""
+    clean = handle.strip().lstrip("@").strip()
+    if not clean:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9._-]+", clean) is None:
+        return await _resolve_channel_by_name(clean)
     url = f"https://www.youtube.com/@{clean}"
     def _resolve():
         try:
@@ -216,6 +220,31 @@ async def resolve_handle_from_channel_id(channel_id: str) -> Optional[str]:
     except asyncio.TimeoutError:
         logger.error(f"Handle resolve timed out for channel {channel_id}")
         return None
+
+
+async def _resolve_channel_by_name(channel_name: str) -> Optional[dict]:
+    """Resolve a display name without putting it in a YouTube handle URL."""
+    clean = channel_name.strip()
+    if not clean:
+        return None
+    try:
+        channel_id = await asyncio.wait_for(
+            asyncio.to_thread(_resolve_channel_id, clean),
+            timeout=_YDL_TIMEOUT,
+        )
+        if not channel_id:
+            return None
+        handle = await resolve_handle_from_channel_id(channel_id)
+        return {
+            'channel_name': clean,
+            'channel_id': channel_id,
+            'handle': handle,
+        }
+    except asyncio.TimeoutError:
+        logger.error(f"Channel name resolve timed out for '{clean}'")
+    except Exception as e:
+        logger.debug(f"Channel name resolve failed for '{clean}': {e}")
+    return None
 
 
 def _resolve_channel_id(channel_name: str) -> Optional[str]:

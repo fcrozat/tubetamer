@@ -1,6 +1,8 @@
 services:
   tubetamer:
-    build: .
+    build:
+      context: .
+      dockerfile: Containerfile
     image: tubetamer
     container_name: tubetamer
     restart: unless-stopped

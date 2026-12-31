@@ -1,0 +1,23 @@
+# Install as /etc/containers/systemd/tubetamer.container (rootful) or
+# ~/.config/containers/systemd/tubetamer.container (rootless).
+# Expects /opt/tubetamer/.env and /opt/tubetamer/config.yaml.
+
+[Unit]
+Description=TubeTamer
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=tubetamer
+Image=ghcr.io/sirterrific/tubetamer:latest
+PublishPort=8080:8080
+EnvironmentFile=/opt/tubetamer/.env
+Volume=/opt/tubetamer/config.yaml:/app/config.yaml:ro,Z
+Volume=brg_db:/app/db
+Volume=brg_videos:/app/db/videos
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
