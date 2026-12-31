@@ -693,9 +693,38 @@ class VideoStore:
             )
             return {row[0] for row in cursor.fetchall()}
 
+    def _approved_page(self, query: str = "", limit: int | None = None,
+                       offset: int = 0, profile_id: str = "default"
+                       ) -> tuple[list[dict], int]:
+        """Read approved rows and their total with one filter and stable order."""
+        where = "status = 'approved' AND profile_id = ?"
+        params: list = [profile_id]
+        if query:
+            pattern = f"%{query}%"
+            where += (
+                " AND (title LIKE ? COLLATE NOCASE "
+                "OR channel_name LIKE ? COLLATE NOCASE)"
+            )
+            params.extend([pattern, pattern])
+        with self._lock:
+            total = self.conn.execute(
+                f"SELECT COUNT(*) FROM videos WHERE {where}", params
+            ).fetchone()[0]
+            sql = (
+                f"SELECT * FROM videos WHERE {where} "
+                "ORDER BY requested_at DESC, id DESC"
+            )
+            row_params = list(params)
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                row_params.extend([limit, max(0, offset)])
+            cursor = self.conn.execute(sql, row_params)
+            return [dict(row) for row in cursor.fetchall()], total
+
     def get_approved(self, profile_id: str = "default") -> list[dict]:
         """Get all approved videos for a profile."""
-        return self.get_by_status("approved", profile_id=profile_id)
+        rows, _total = self._approved_page(profile_id=profile_id)
+        return rows
 
     def get_pending(self, profile_id: str = "default") -> list[dict]:
         """Get all pending videos for a profile."""
@@ -733,21 +762,13 @@ class VideoStore:
             return [dict(row) for row in cursor.fetchall()]
 
     def get_approved_page(self, page: int = 0, page_size: int = 24,
-                          profile_id: str = "default", offset: int | None = None
-                          ) -> tuple[list[dict], int]:
+                          profile_id: str = "default", offset: int | None = None,
+                          query: str = "") -> tuple[list[dict], int]:
         """Get approved videos with a total count, by page or absolute offset."""
-        with self._lock:
-            total = self.conn.execute(
-                "SELECT COUNT(*) FROM videos WHERE status = 'approved' AND profile_id = ?",
-                (profile_id,),
-            ).fetchone()[0]
-            row_offset = page * page_size if offset is None else max(0, offset)
-            cursor = self.conn.execute(
-                "SELECT * FROM videos WHERE status = 'approved' AND profile_id = ? "
-                "ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?",
-                (profile_id, page_size, row_offset),
-            )
-            return [dict(row) for row in cursor.fetchall()], total
+        row_offset = page * page_size if offset is None else max(0, offset)
+        return self._approved_page(
+            query=query, limit=page_size, offset=row_offset, profile_id=profile_id
+        )
 
     def get_approved_shorts(self, limit: int = 50, profile_id: str = "default") -> list[dict]:
         """Get approved Shorts for a profile."""
@@ -767,20 +788,9 @@ class VideoStore:
     def search_approved_page(self, query: str, limit: int = 50, offset: int = 0,
                              profile_id: str = "default") -> tuple[list[dict], int]:
         """Search approved videos with a stable page and total match count."""
-        pattern = f"%{query}%"
-        with self._lock:
-            total = self.conn.execute(
-                "SELECT COUNT(*) FROM videos WHERE status = 'approved' AND profile_id = ? "
-                "AND (title LIKE ? COLLATE NOCASE OR channel_name LIKE ? COLLATE NOCASE)",
-                (profile_id, pattern, pattern),
-            ).fetchone()[0]
-            cursor = self.conn.execute(
-                "SELECT * FROM videos WHERE status = 'approved' AND profile_id = ? "
-                "AND (title LIKE ? COLLATE NOCASE OR channel_name LIKE ? COLLATE NOCASE) "
-                "ORDER BY requested_at DESC, id DESC LIMIT ? OFFSET ?",
-                (profile_id, pattern, pattern, limit, max(0, offset)),
-            )
-            return [dict(row) for row in cursor.fetchall()], total
+        return self.get_approved_page(
+            page_size=limit, profile_id=profile_id, offset=offset, query=query
+        )
 
     def get_active_videos(self, limit: int = 50, profile_id: str = "default") -> list[dict]:
         """Get approved non-Short videos that are still active for a profile."""

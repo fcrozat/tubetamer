@@ -26,7 +26,8 @@ Contract (all routes require the dedicated admin bearer credential):
 * ``GET``/``PUT``/``PATCH``/``POST /profiles/{profile_id}/time`` and the same
   methods under ``/time/{day}`` read/write limits, schedules and day overrides;
   ``POST``/``PUT .../time/bonus`` adds today's bonus.  Approved videos are
-  available from ``GET .../videos/approved`` with ``q``, ``limit`` and ``offset``.
+  available from ``GET .../videos/approved``; the supported alias is
+  ``GET .../approved-videos``. Both accept ``q``, ``limit`` and ``offset``.
   Channel category and removal actions are under ``.../channels/{channel}``.
 
 The middleware performs the primary authentication check.  The small guard in
@@ -1013,10 +1014,9 @@ async def admin_approved_videos(
     if error is not None:
         return error
     query = q.strip()
-    if query:
-        rows, total = store.search_approved_page(query, limit=limit, offset=offset)
-    else:
-        rows, total = store.get_approved_page(page_size=limit, offset=offset)
+    rows, total = store.get_approved_page(
+        page_size=limit, offset=offset, query=query
+    )
     return {
         "ok": True,
         "profile_id": profile_id,
