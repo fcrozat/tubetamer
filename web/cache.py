@@ -271,7 +271,7 @@ def invalidate_channel_cache(state, profile_id: str = ""):
             for attr in ("catalog_caches", "catalog_cache_times", "channel_caches"):
                 getattr(state, attr, {}).pop(profile_id, None)
             return
-        invalidate_catalog_cache(state)
+        invalidate_catalog_cache(state, profile_id)
         cache = get_profile_cache(state, profile_id)
         cache["updated_at"] = 0.0
         try:

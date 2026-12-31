@@ -318,6 +318,23 @@ class TestVideoStoreChannels:
         video_store.add_channel("HandleCh", "allowed", handle="@handlech")
         assert video_store.remove_channel("@handlech") is True
 
+    def test_remove_channel_by_id_is_profile_scoped(self, video_store):
+        video_store.create_profile("p1", "P1")
+        video_store.create_profile("p2", "P2")
+        video_store.add_channel("One", "allowed", channel_id="UCshared", profile_id="p1")
+        video_store.add_channel("Two", "allowed", channel_id="UCshared", profile_id="p2")
+
+        assert video_store.remove_channel("UCshared", profile_id="p1") is True
+        assert video_store.get_channels("allowed", profile_id="p1") == []
+        assert video_store.get_channels("allowed", profile_id="p2") == ["Two"]
+
+    def test_remove_channel_rejects_ambiguous_handle(self, video_store):
+        video_store.add_channel("First", "allowed", handle="@shared")
+        video_store.add_channel("Second", "allowed", handle="@shared")
+
+        assert video_store.remove_channel("@shared") is False
+        assert video_store.get_channels("allowed") == ["First", "Second"]
+
     def test_is_channel_allowed_blocked(self, video_store):
         video_store.add_channel("Good", "allowed")
         video_store.add_channel("Bad", "blocked")
