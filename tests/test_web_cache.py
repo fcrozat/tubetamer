@@ -22,6 +22,31 @@ def test_build_active_row_includes_allowlisted_channel_videos(video_store):
     assert any(v["video_id"] == "lego1234567" for v in active)
 
 
+def test_deleted_profile_cache_invalidation_drops_only_target(video_store):
+    from web.cache import invalidate_channel_cache
+
+    video_store.create_profile("default", "Default")
+    video_store.create_profile("bob", "Bob")
+    state = SimpleNamespace(
+        video_store=video_store,
+        catalog_caches={"bob": {"stale": True}, "default": {"stale": True}},
+        catalog_cache_times={"bob": 123.0, "default": 456.0},
+        channel_caches={"bob": {"updated_at": 123.0}, "default": {"updated_at": 456.0}},
+        word_filter_cache=["cached-pattern"],
+    )
+    video_store.delete_profile("bob")
+
+    invalidate_channel_cache(state, "bob")
+
+    assert "bob" not in state.catalog_caches
+    assert "bob" not in state.catalog_cache_times
+    assert "bob" not in state.channel_caches
+    assert state.catalog_caches["default"] == {"stale": True}
+    assert state.catalog_cache_times["default"] == 456.0
+    assert state.channel_caches["default"]["updated_at"] == 456.0
+    assert state.word_filter_cache == ["cached-pattern"]
+
+
 def test_annotate_categories_video_category_beats_channel_category(tmp_path):
     from data.child_store import ChildStore
     from data.video_store import VideoStore

@@ -534,6 +534,57 @@ def test_profile_delete_cascades_and_drops_caches(client, store):
     assert "delete-me" not in client.app.state.catalog_cache_times
 
 
+def test_profile_delete_only_invalidates_target_caches(client, store):
+    state = client.app.state
+    state.catalog_caches["bob"] = {"stale": True}
+    state.catalog_cache_times["bob"] = 123.0
+    state.channel_caches["bob"] = {"updated_at": 123.0}
+    state.catalog_caches["default"] = {"stale": True}
+    state.catalog_cache_times["default"] = 456.0
+    state.channel_caches["default"] = {"updated_at": 456.0}
+    state.word_filter_cache = ["cached-pattern"]
+
+    response = client.request("DELETE", "/api/v1/admin/profiles/bob", headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert "bob" not in state.catalog_caches
+    assert "bob" not in state.catalog_cache_times
+    assert "bob" not in state.channel_caches
+    assert state.catalog_caches["default"] == {"stale": True}
+    assert state.catalog_cache_times["default"] == 456.0
+    assert state.channel_caches["default"]["updated_at"] == 456.0
+    assert state.word_filter_cache == ["cached-pattern"]
+
+
+def test_default_profile_delete_removes_legacy_settings_on_recreate(client, store):
+    store.set_setting("daily_limit_minutes", "30")
+    store.set_setting("sat_schedule_start", "10:00")
+    store.set_setting("legacy_custom", "old")
+    store.set_setting("default:daily_limit_minutes", "45")
+    store.set_setting("bob:daily_limit_minutes", "60")
+    store.set_setting("session_secret", "keep-session")
+    store.set_setting("api_secret", "keep-api")
+    store.set_setting("last_notified_version", "keep-version")
+
+    deleted = client.request("DELETE", "/api/v1/admin/profiles/default", headers=_auth())
+    assert deleted.status_code == 200, deleted.text
+    recreated = client.post(
+        "/api/v1/admin/profiles",
+        json={"profile_id": "default", "display_name": "Alice Again"},
+        headers=_auth(),
+    )
+    assert recreated.status_code == 200, recreated.text
+
+    default = ChildStore(store, "default")
+    assert default.get_setting("daily_limit_minutes", "") == ""
+    assert default.get_setting("sat_schedule_start", "") == ""
+    assert default.get_setting("legacy_custom", "") == ""
+    assert store.get_setting("bob:daily_limit_minutes", "") == "60"
+    assert store.get_setting("session_secret", "") == "keep-session"
+    assert store.get_setting("api_secret", "") == "keep-api"
+    assert store.get_setting("last_notified_version", "") == "keep-version"
+
+
 def test_global_word_filters_and_cache_invalidation(client, store):
     client.app.state.catalog_cache_times["default"] = 123.0
     client.app.state.word_filter_cache = ["cached-pattern"]

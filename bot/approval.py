@@ -239,7 +239,7 @@ class ApprovalMixin:
             return
         if self.video_store.delete_profile(profile_id):
             if self.on_channel_change:
-                self.on_channel_change()
+                self.on_channel_change(profile_id)
             await _edit_msg(query, _md(self.tr(
                 "Deleted profile: **{name}** and all associated data.",
                 name=p["display_name"],

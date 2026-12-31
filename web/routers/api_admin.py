@@ -265,8 +265,8 @@ def _invalidate_all_caches(state) -> None:
 
 
 def _invalidate_deleted_profile(state, profile_id: str) -> None:
-    """Drop a deleted profile's caches as well as marking shared caches stale."""
-    _invalidate_all_caches(state)
+    """Drop only the deleted profile's caches."""
+    _ensure_cache_state(state)
     state.catalog_caches.pop(profile_id, None)
     state.channel_caches.pop(profile_id, None)
     state.catalog_cache_times.pop(profile_id, None)
