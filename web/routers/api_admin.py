@@ -48,6 +48,7 @@ from utils import DAY_NAMES, get_bonus_minutes, get_today_str, parse_time_input
 from version import __version__
 from web.cache import invalidate_catalog_cache, invalidate_channel_cache
 from web.helpers import (
+    VIDEO_ID_RE,
     autoload_enabled as autoload_enabled_for_profile,
     get_category_time_info,
     get_next_start_time,
@@ -1092,6 +1093,8 @@ async def admin_video_status(
 ):
     if not _admin_authorized(request):
         return _unauthorized()
+    if not VIDEO_ID_RE.match(video_id):
+        return JSONResponse({"error": "invalid_video_id"}, status_code=400)
     video_store = getattr(request.app.state, "video_store", None)
     if video_store is None or video_store.get_profile(profile_id) is None:
         return JSONResponse({"error": "profile_not_found"}, status_code=404)
