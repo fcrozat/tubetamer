@@ -293,6 +293,37 @@ def test_video_status_actions_callbacks_and_cache_invalidation(client, store):
     assert download.await_count == 2
 
 
+@pytest.mark.parametrize(
+    ("initial_status", "requested_status"),
+    [("pending", "approved"), ("approved", "denied")],
+)
+def test_video_status_rejects_malformed_id_without_side_effects(
+    client, store, initial_status, requested_status
+):
+    video_id = "bad"
+    _add_video(store, "default", video_id, status=initial_status, category="fun")
+    download = AsyncMock()
+    delete = AsyncMock()
+    client.app.state.download_on_approve = download
+    client.app.state.delete_on_revoke = delete
+    client.app.state.catalog_cache_times["default"] = 123.0
+
+    response = client.post(
+        f"/api/v1/admin/profiles/default/videos/{video_id}/status",
+        json={"status": requested_status, "category": "edu"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "invalid_video_id"}
+    video = store.get_video(video_id, profile_id="default")
+    assert video["status"] == initial_status
+    assert video["category"] == "fun"
+    assert client.app.state.catalog_cache_times["default"] == 123.0
+    download.assert_not_awaited()
+    delete.assert_not_awaited()
+
+
 def test_video_status_rejects_invalid_body_and_missing_rows(client, store):
     _add_video(store, "default", VID_PENDING)
     path = f"/api/v1/admin/profiles/default/videos/{VID_PENDING}/status"
