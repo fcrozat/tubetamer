@@ -647,6 +647,40 @@ class TestLegacyMigration:
         finally:
             store.close()
 
+    def test_pre_profile_rebuild_preserves_autoincrement_high_water_marks(self, tmp_path):
+        import sqlite3
+        path = str(tmp_path / "old_sequences.db")
+        c = sqlite3.connect(path)
+        c.executescript("""
+            CREATE TABLE videos (id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL, channel_name TEXT NOT NULL, thumbnail_url TEXT, duration INTEGER,
+                status TEXT NOT NULL DEFAULT 'pending',
+                requested_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT,
+                view_count INTEGER DEFAULT 0, last_viewed_at TEXT);
+            INSERT INTO videos (id, video_id, title, channel_name, status)
+                VALUES (1, 'oldvideo001', 'T', 'C', 'approved');
+            INSERT INTO videos (id, video_id, title, channel_name, status)
+                VALUES (5, 'deleted001', 'T', 'C', 'approved');
+            DELETE FROM videos WHERE id = 5;
+            CREATE TABLE channels (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_name TEXT NOT NULL UNIQUE COLLATE NOCASE, status TEXT NOT NULL DEFAULT 'allowed',
+                added_at TEXT NOT NULL DEFAULT (datetime('now')));
+            INSERT INTO channels (id, channel_name, status) VALUES (1, 'C', 'allowed');
+            INSERT INTO channels (id, channel_name, status) VALUES (5, 'Deleted', 'allowed');
+            DELETE FROM channels WHERE id = 5;
+        """)
+        c.commit()
+        c.close()
+
+        store = VideoStore(db_path=path)
+        try:
+            assert store.add_video("newvideo002", "N", "C")["id"] == 6
+            store.add_channel("New Channel", "allowed")
+            rows = store.get_channel_rows_with_ids("allowed")
+            assert [row["id"] for row in rows if row["channel_name"] == "New Channel"] == [6]
+        finally:
+            store.close()
+
 
 class TestPruneTokens:
     def test_old_revoked_tokens_are_deleted_live_ones_kept(self, video_store):

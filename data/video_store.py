@@ -236,6 +236,26 @@ class VideoStore:
             self._rebuild_channels_table()
             logger.info("Migrated channels: added profile_id, updated unique constraint")
 
+    def _autoincrement_sequence(self, table: str) -> int:
+        """Return the last allocated ID, including IDs of deleted rows."""
+        row = self.conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)
+        ).fetchone()
+        return max(0, int(row[0])) if row and row[0] is not None else 0
+
+    @staticmethod
+    def _restore_autoincrement_sequence_sql(table: str, sequence: int) -> str:
+        """Keep a rebuilt AUTOINCREMENT table from reusing deleted IDs."""
+        return f"""
+            INSERT INTO sqlite_sequence(name, seq)
+            SELECT '{table}', {sequence}
+            WHERE {sequence} > 0
+              AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = '{table}');
+            UPDATE sqlite_sequence
+            SET seq = MAX(seq, {sequence})
+            WHERE name = '{table}';
+        """
+
     def _rebuild_videos_table(self) -> None:
         """Rebuild videos table with profile_id and new unique constraint."""
         # The copy below reads these; an old table may not have them yet
@@ -243,8 +263,10 @@ class VideoStore:
         self._add_column_if_missing("videos", "resume_seconds", "INTEGER DEFAULT 0")
         self._add_column_if_missing("videos", "download_status", "TEXT DEFAULT ''")
         self._add_column_if_missing("videos", "status_version", "INTEGER NOT NULL DEFAULT 0")
+        previous_sequence = self._autoincrement_sequence("videos")
+        sequence_sql = self._restore_autoincrement_sequence_sql("videos", previous_sequence)
         # One transaction: a crash between DROP and RENAME must not leave no `videos` table
-        self.conn.executescript("""
+        self.conn.executescript(f"""
             BEGIN;
             DROP TABLE IF EXISTS videos_new;
             CREATE TABLE videos_new (
@@ -280,6 +302,7 @@ class VideoStore:
             FROM videos;
             DROP TABLE videos;
             ALTER TABLE videos_new RENAME TO videos;
+            {sequence_sql}
             CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status);
             CREATE INDEX IF NOT EXISTS idx_videos_profile ON videos(profile_id);
             COMMIT;
@@ -288,7 +311,9 @@ class VideoStore:
 
     def _rebuild_channels_table(self) -> None:
         """Rebuild channels table with profile_id and new unique constraint."""
-        self.conn.executescript("""
+        previous_sequence = self._autoincrement_sequence("channels")
+        sequence_sql = self._restore_autoincrement_sequence_sql("channels", previous_sequence)
+        self.conn.executescript(f"""
             BEGIN;
             DROP TABLE IF EXISTS channels_new;
             CREATE TABLE channels_new (
@@ -309,6 +334,7 @@ class VideoStore:
             FROM channels;
             DROP TABLE channels;
             ALTER TABLE channels_new RENAME TO channels;
+            {sequence_sql}
             CREATE INDEX IF NOT EXISTS idx_channels_profile ON channels(profile_id);
             COMMIT;
         """)

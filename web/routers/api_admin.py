@@ -1199,6 +1199,21 @@ async def admin_write_time(
                 positive_categories.append(key)
     if positive_flat and positive_categories:
         return _error("conflicting_limits")
+    if positive_flat and selected_day:
+        # Clearing a day category override can expose a positive global
+        # category budget and reactivate category mode.  That conflicts with
+        # the requested flat cap; reject before any write instead of silently
+        # discarding the explicit ``null``.
+        for key in ("edu_limit_minutes", "fun_limit_minutes"):
+            if key not in cleared_limits:
+                continue
+            fallback = store.get_setting(key, "")
+            try:
+                fallback_positive = int(fallback) > 0
+            except (TypeError, ValueError):
+                fallback_positive = False
+            if fallback_positive:
+                return _error("conflicting_limits")
     if positive_flat:
         # Simple mode replaces category budgets.  Write an explicit zero for
         # the other mode, including when the request also says ``off``: an

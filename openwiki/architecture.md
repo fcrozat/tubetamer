@@ -6,7 +6,7 @@ tags: [architecture, startup, main, fastapi]
 openwiki_generated: true
 verified:
   - by: openwiki/0.11.0
-    at: 2026-12-22T18:23:13.541Z
+    at: 2026-12-31T14:08:15.645Z
 sources:
   - id: openwiki-source-833e692518af9eeaf8564cc6
     resource: repo://main.py
@@ -43,7 +43,7 @@ flowchart LR
 3. If a Telegram bot token and admin chat ID are set, creates `TubeTamerBot` (it also gets the path to `starter-channels.yaml`).
 4. Fills `fastapi_app.state` with shared objects: the video store, the web, watch-limit and YouTube configs, the locale and time format, a `YouTubeExtractor`, and callbacks (see below).
 5. If `local_playback.enabled` is true, creates a `VideoDownloader` (video dir, quality, max storage, concurrency, retention, subtitle languages) and connects it to the bot's approve/revoke events.
-6. Adds the middleware: `SecurityHeadersMiddleware`, `PinAuthMiddleware` (with the config PIN) and Starlette `SessionMiddleware`. The session secret comes from `web.session_secret` when configured. Otherwise it is created once and saved in the DB settings table. Sessions last 86400 s with `same_site="strict"`.
+6. Adds the middleware: `SecurityHeadersMiddleware`, `PinAuthMiddleware` (with the config PIN and the dedicated Home Assistant admin token) and Starlette `SessionMiddleware`. The session secret comes from `web.session_secret` when configured. Otherwise it is created once and saved in the DB settings table. Sessions last 86400 s with `same_site="strict"`.
 
 `TubeTamer.run()` starts the bot, starts the downloader workers (retrying downloads that failed before), prunes old `watch_log`/`search_log` rows, starts `_backfill_loop`, and serves FastAPI through `uvicorn.Server`.
 
@@ -74,7 +74,7 @@ Callbacks set in `setup()` connect the web app and the bot:
 
 ## FastAPI app (`web/app.py`)
 
-`web/app.py` creates the `FastAPI` instance with a `lifespan` context manager. On startup it launches `channel_cache_loop(app.state)` as a background task. The module also mounts `/static`, registers the Jinja2 filters, and includes the routers: auth, profile, ytproxy, catalog, pages, pwa, search, watch, stream and `api_v1`. The last one serves native clients such as the [Android apps](android-tv.md); see [API v1](api-v1.md).
+`web/app.py` creates the `FastAPI` instance with a `lifespan` context manager. On startup it launches `channel_cache_loop(app.state)` as a background task. The module also mounts `/static`, registers the Jinja2 filters, and includes the routers: auth, profile, ytproxy, catalog, pages, pwa, search, watch, stream, `api_v1` and the separate `api_admin` router. `api_v1` serves native clients such as the [Android apps](android-tv.md); see [API v1](api-v1.md). `api_admin` serves the dedicated bearer-only administration API documented in [admin-api.md](admin-api.md), with authentication isolated from child cookie and device-token authentication.
 
 `RateLimitExceeded` (slowapi) is turned into an HTTP 429 with `Retry-After: 5`. Paths under `/api/` get a JSON body, other paths get a short localized HTML page.
 
