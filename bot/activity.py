@@ -217,7 +217,7 @@ class ActivityMixin:
             lines.append(f"{icon} {ts}  {title}")
         lines.append("```")
 
-        nav = _nav_row(page, total, page_size, f"logs_page:{profile_id}:{days}",
+        nav = _nav_row(page, total, page_size, f"logs_page:{self._profile_callback_value(profile_id)}:{days}",
                        back_label=self.tr("Back"), next_label=self.tr("Next"))
         keyboard = InlineKeyboardMarkup([nav]) if nav else None
         return _md("\n".join(lines)), keyboard
@@ -291,7 +291,7 @@ class ActivityMixin:
             lines.append(f"{ts}  {query}")
         lines.append("```")
 
-        nav = _nav_row(page, total, ps, f"search_page:{profile_id}:{days}",
+        nav = _nav_row(page, total, ps, f"search_page:{self._profile_callback_value(profile_id)}:{days}",
                        back_label=self.tr("Back"), next_label=self.tr("Next"))
         keyboard = InlineKeyboardMarkup([nav]) if nav else None
         return _md("\n".join(lines)), keyboard

@@ -1,6 +1,7 @@
 """TubeTamer Telegram Bot - parent approval for YouTube videos."""
 
 import asyncio
+import hashlib
 import logging
 import time
 from pathlib import Path
@@ -91,6 +92,34 @@ class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, Comm
         """Get a ChildStore for a specific profile."""
         return ChildStore(self.video_store, profile_id)
 
+    @staticmethod
+    def _profile_callback_value(profile_id: str) -> str:
+        """Keep ordinary short callbacks readable; encode unsafe/long IDs."""
+        if (
+            profile_id
+            and len(profile_id.encode("utf-8")) <= 20
+            and ":" not in profile_id
+            and not profile_id.startswith("~p")
+            and not any(ord(char) < 32 or ord(char) == 127 for char in profile_id)
+        ):
+            return profile_id
+        digest = hashlib.sha256(profile_id.encode("utf-8")).hexdigest()[:24]
+        return f"~p{digest}"
+
+    def _resolve_callback_profile_refs(self, parts: list[str]) -> list[str]:
+        """Resolve compact profile references before route parsing/dispatch."""
+        if not any(part.startswith("~p") for part in parts):
+            return parts
+        references: dict[str, list[str]] = {}
+        for profile in self._get_profiles():
+            value = self._profile_callback_value(profile["id"])
+            if value.startswith("~p"):
+                references.setdefault(value, []).append(profile["id"])
+        return [
+            references[part][0] if len(references.get(part, [])) == 1 else part
+            for part in parts
+        ]
+
     def _get_profiles(self) -> list[dict]:
         """Get all profiles."""
         return self.video_store.get_profiles()
@@ -176,7 +205,7 @@ class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, Comm
         buttons = []
         row = []
         for p in profiles:
-            row.append(InlineKeyboardButton(p["display_name"], callback_data=f"child_sel:{p['id']}"))
+            row.append(InlineKeyboardButton(p["display_name"], callback_data=f"child_sel:{self._profile_callback_value(p['id'])}"))
             if len(row) == 3:
                 buttons.append(row)
                 row = []
@@ -445,6 +474,8 @@ class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, Comm
         # unallow/unblock: channel names may contain colons → rejoin from index 2
         CallbackRoute("unallow",         "_cb_channel_remove",      min_parts=3, answer=None, rejoin_from=2),
         CallbackRoute("unblock",         "_cb_channel_remove",      min_parts=3, answer=None, rejoin_from=2),
+        CallbackRoute("channel_remove",  "_cb_channel_remove_by_id", min_parts=3, max_parts=3, answer=None,
+                       constraints={1: frozenset({"unallow", "unblock"})}, int_parts=frozenset({2})),
 
         # Setup hub (onboard)
         CallbackRoute("onboard_done",           "_cb_onboard_done",            min_parts=1, answer=None),
@@ -492,7 +523,7 @@ class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, Comm
         if data == "noop":
             await query.answer()
             return
-        parts = data.split(":")
+        parts = self._resolve_callback_profile_refs(data.split(":"))
 
         result = match_route(self._CALLBACK_ROUTES, parts)
         if result is not None:

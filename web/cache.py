@@ -308,7 +308,7 @@ async def channel_cache_loop(state):
 # ---------------------------------------------------------------------------
 
 def get_word_filter_patterns(state) -> list[re.Pattern]:
-    """Compile word filter patterns (cached; invalidated with catalog cache)."""
+    """Compile word filter patterns (cached until a global catalog change)."""
     if getattr(state, "word_filter_cache", None) is not None:
         return state.word_filter_cache
     vs = getattr(state, "video_store", None)
@@ -332,7 +332,7 @@ def title_matches_filter(title: str, patterns: list[re.Pattern]) -> bool:
 # ---------------------------------------------------------------------------
 
 def invalidate_catalog_cache(state, profile_id: str = ""):
-    """Mark catalog cache and word filter cache as stale."""
+    """Mark catalog caches stale; global changes also clear word filters."""
     times = getattr(state, "catalog_cache_times", None)
     if times is None:
         times = {}
@@ -347,7 +347,9 @@ def invalidate_catalog_cache(state, profile_id: str = ""):
         keys.update(getattr(state, "catalog_caches", None) or {})
         for k in keys:
             times[k] = 0.0
-    state.word_filter_cache = None
+        # Word filters are global, so profile-scoped changes must not clear
+        # their compiled cache. Global changes still invalidate it.
+        state.word_filter_cache = None
 
 
 def build_shorts_catalog(state, profile_id: str = "default") -> list[dict]:

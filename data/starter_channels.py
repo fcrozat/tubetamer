@@ -34,19 +34,30 @@ def load_starter_channels(path: Optional[Path] = None) -> list[dict]:
         logger.warning("Starter channels file missing 'channels' key")
         return []
 
+    channels = data["channels"]
+    if not isinstance(channels, list):
+        logger.warning("Starter channels 'channels' value must be a list")
+        return []
+
     result = []
-    for entry in data["channels"]:
+    for entry in channels:
         if not isinstance(entry, dict):
             continue
-        handle = entry.get("handle", "").strip()
-        name = entry.get("name", "").strip()
+        fields = [
+            entry.get(key, "")
+            for key in ("handle", "name", "category", "description")
+        ]
+        if any(not isinstance(value, str) for value in fields):
+            logger.warning(f"Skipping starter channel with non-string metadata: {entry}")
+            continue
+        handle, name, category, description = (value.strip() for value in fields)
         if not handle or not name:
             logger.warning(f"Skipping starter channel missing handle/name: {entry}")
             continue
-        if not _HANDLE_RE.match(handle):
+        if not _HANDLE_RE.fullmatch(handle):
             logger.warning(f"Skipping invalid handle: {handle}")
             continue
-        category = entry.get("category", "").strip().lower() or None
+        category = category.lower() or None
         if category and category not in _VALID_CATEGORIES:
             logger.warning(f"Skipping invalid category '{category}' for {handle}")
             category = None
@@ -54,7 +65,7 @@ def load_starter_channels(path: Optional[Path] = None) -> list[dict]:
             "handle": handle.lower(),
             "name": name,
             "category": category,
-            "description": entry.get("description", "").strip(),
+            "description": description,
         })
 
     logger.info(f"Loaded {len(result)} starter channels")

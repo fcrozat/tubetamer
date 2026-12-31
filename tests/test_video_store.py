@@ -1,8 +1,34 @@
 """Tests for data/video_store.py — CRUD, channels, profiles, settings, watch tracking."""
 
+from datetime import datetime, timedelta
+
 import pytest
 
 from data.video_store import VideoStore
+
+
+_REPORT_NOW = datetime(2026, 3, 10, 12, 0, 0)
+_REPORT_CUTOFF = _REPORT_NOW - timedelta(days=7)
+
+
+def _install_advancing_report_clock(store):
+    """Make each SQLite 'now' call advance, exposing split count/select cutoffs."""
+    now_calls = 0
+
+    def fake_datetime(*args):
+        nonlocal now_calls
+        if args and args[0] == "now":
+            now_calls += 1
+            value = _REPORT_NOW + timedelta(seconds=now_calls - 1)
+        else:
+            value = datetime.strptime(args[0], "%Y-%m-%d %H:%M:%S")
+        for modifier in args[1:]:
+            if modifier != "-7 days":
+                raise AssertionError(f"unexpected report modifier: {modifier}")
+            value -= timedelta(days=7)
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+
+    store.conn.create_function("datetime", -1, fake_datetime)
 
 
 class TestVideoStoreVideoCRUD:
@@ -48,6 +74,8 @@ class TestVideoStoreVideoCRUD:
         v = video_store.get_video("stat1234567")
         assert v["status"] == "approved"
         assert v["decided_at"] is not None
+        assert "status_version" not in v
+        assert video_store.get_video_revision("stat1234567") == 1
 
     def test_update_status_nonexistent(self, video_store):
         assert video_store.update_status("nonexistent1", "approved") is False
@@ -472,6 +500,36 @@ class TestVideoStoreWatchTracking:
 
         assert first_total == second_total == 3
         assert [row["video_id"] for row in first + second] == list(reversed(video_ids))
+
+
+class TestVideoStoreReportCutoffs:
+    def test_activity_page_uses_one_cutoff_for_count_and_select(self, video_store):
+        video_store.add_video("boundary001", "Boundary", "Ch")
+        video_store.conn.execute(
+            "UPDATE videos SET requested_at = ? WHERE video_id = ?",
+            (_REPORT_CUTOFF.strftime("%Y-%m-%d %H:%M:%S"), "boundary001"),
+        )
+        video_store.conn.commit()
+        _install_advancing_report_clock(video_store)
+
+        rows, total = video_store.get_recent_activity_page(days=7)
+
+        assert total == 1
+        assert [row["video_id"] for row in rows] == ["boundary001"]
+
+    def test_search_page_uses_one_cutoff_for_count_and_select(self, video_store):
+        video_store.record_search("boundary", 1)
+        video_store.conn.execute(
+            "UPDATE search_log SET searched_at = ? WHERE query = ?",
+            (_REPORT_CUTOFF.strftime("%Y-%m-%d %H:%M:%S"), "boundary"),
+        )
+        video_store.conn.commit()
+        _install_advancing_report_clock(video_store)
+
+        rows, total = video_store.get_recent_searches_page(days=7)
+
+        assert total == 1
+        assert [row["query"] for row in rows] == ["boundary"]
 
 
 class TestVideoStoreSearch:

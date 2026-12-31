@@ -139,7 +139,7 @@ class CommandsMixin:
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton(
                 self.tr("Delete {name} and all data", name=target["display_name"]),
-                callback_data=f"child_del:{target['id']}",
+                callback_data=f"child_del:{self._profile_callback_value(target['id'])}",
             ),
         ]])
         await update.effective_message.reply_text(
@@ -458,10 +458,10 @@ class CommandsMixin:
             lines.append(f"  _{ch} \u00b7 {duration}_")
             lines.append("")
             buttons.append([InlineKeyboardButton(
-                self.tr("Resend: {title}", title=v["title"][:30]), callback_data=f"resend:{profile_id}:{v['video_id']}",
+                self.tr("Resend: {title}", title=v["title"][:30]), callback_data=f"resend:{self._profile_callback_value(profile_id)}:{v['video_id']}",
             )])
 
-        nav = _nav_row(page, total, ps, f"pending_page:{profile_id}",
+        nav = _nav_row(page, total, ps, f"pending_page:{self._profile_callback_value(profile_id)}",
                        back_label=self.tr("Back"), next_label=self.tr("Next"))
         if nav:
             buttons.append(nav)
@@ -549,7 +549,7 @@ class CommandsMixin:
             lines.append(f"  /revoke\\_{vid.replace('-', '_')}")
             lines.append("")
 
-        nav = _nav_row(page, total, ps, f"approved_page:{profile_id}",
+        nav = _nav_row(page, total, ps, f"approved_page:{self._profile_callback_value(profile_id)}",
                        back_label=self.tr("Back"), next_label=self.tr("Next"))
         keyboard = InlineKeyboardMarkup([nav]) if nav else None
         return _md("\n".join(lines)), keyboard
@@ -596,7 +596,7 @@ class CommandsMixin:
             return
         token = self._new_confirmation(
             update.effective_chat.id, "video_revoke",
-            ("revoke", found_profile["id"], video_id, True),
+            self._video_revoke_confirmation_args(found_profile["id"], video, command=True),
         )
         prompt = self.tr("Revoke approval for **{title}**?", title=_esc(video["title"]))
         await update.effective_message.reply_text(
