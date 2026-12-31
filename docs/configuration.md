@@ -86,6 +86,72 @@ Approved-video reads use `GET /api/v1/admin/profiles/{profile_id}/videos/approve
 `GET /api/v1/admin/profiles/{profile_id}/approved-videos` is a supported alias
 with the same `q`, `limit`, and `offset` parameters and response contract.
 
+#### Starter channel catalog and import
+
+Both starter routes require the dedicated admin bearer token; child profile
+cookies and device tokens are not accepted.
+
+* `GET /api/v1/admin/starter-channels` returns the existing YAML loader's
+  catalog from `starter-channels.yaml`:
+
+  ```json
+  {
+    "ok": true,
+    "channels": [
+      {
+        "handle": "@scishow",
+        "name": "SciShow",
+        "category": "edu",
+        "description": "Science explainers for all ages"
+      }
+    ]
+  }
+  ```
+
+  The loader normalizes catalog handles to lowercase. A missing or invalid
+  catalog produces an empty `channels` list.
+
+* `POST /api/v1/admin/profiles/{profile_id}/starter-channels` imports one
+  catalog entry into exactly the profile in the path. The JSON body is:
+
+  ```json
+  {"handle": "@scishow"}
+  ```
+
+  Handle matching is case-insensitive. The category comes from the catalog;
+  the channel name, `channel_id`, and handle stored in the database come from
+  the existing YouTube resolver and must all be present, non-empty strings.
+  The stored handle must have canonical `@handle` syntax. A successful write
+  returns `200` with `imported: true`, `already_imported: false`, and a
+  `channel` object containing `name`, `status: "allowed"`, `channel_id`,
+  `handle`, and `category` (an empty string when the catalog has no category).
+
+  If the target profile already has a complete allowed row for the requested
+  handle, the import is idempotent: it returns `200` with `imported: false`,
+  `already_imported: true`, and that channel; it does not resolve again, write,
+  or invalidate caches. Rows belonging to other profiles do not participate in
+  this check. A blocked row in the target profile is never treated as a
+  successful allowed import and is not silently unblocked.
+
+  Errors are JSON with one `error` field:
+
+  | Status | Error | Meaning |
+  | --- | --- | --- |
+  | `401` | `invalid_token` | Missing, invalid, or non-admin credentials. |
+  | `404` | `profile_not_found` | The path profile does not exist. |
+  | `503` | `store_unavailable` | The video store is unavailable. |
+  | `400` | `invalid_json` | The body is malformed or is not a JSON object. |
+  | `400` | `invalid_handle` | `handle` is missing, blank, or not a string. |
+  | `404` | `starter_not_found` | The handle is not in the starter catalog. |
+  | `409` | `channel_blocked` | A blocked row in the target profile matches the requested or resolved channel. |
+  | `409` | `channel_conflict` | An allowed row with the same display name has a different `channel_id`; the row is not overwritten. |
+  | `502` | `starter_resolution_failed` | The resolver raised, returned no/invalid metadata, or omitted/blanked any canonical field. |
+
+  Resolver failures and incomplete metadata never write the database or
+  invalidate caches. Blocked-row and channel-conflict errors likewise leave
+  the database and caches unchanged. Only an actual import write invalidates the target
+  profile's catalog and channel caches; other profiles' caches are untouched.
+
 #### Paginated profile reports
 
 The following read-only routes all require the dedicated admin bearer token;
