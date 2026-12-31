@@ -80,6 +80,7 @@ class VideoStore:
                 status TEXT NOT NULL DEFAULT 'pending',
                 requested_at TEXT NOT NULL DEFAULT (datetime('now')),
                 decided_at TEXT,
+                status_version INTEGER NOT NULL DEFAULT 0,
                 view_count INTEGER DEFAULT 0,
                 last_viewed_at TEXT,
                 profile_id TEXT NOT NULL DEFAULT 'default',
@@ -105,6 +106,7 @@ class VideoStore:
                 status TEXT NOT NULL DEFAULT 'allowed',
                 channel_id TEXT,
                 added_at TEXT NOT NULL DEFAULT (datetime('now')),
+                status_version INTEGER NOT NULL DEFAULT 0,
                 profile_id TEXT NOT NULL DEFAULT 'default',
                 UNIQUE(channel_name, profile_id)
             )
@@ -112,9 +114,11 @@ class VideoStore:
         # Migrate: add columns if missing (pre-profile legacy columns)
         self._add_column_if_missing("channels", "channel_id", "TEXT")
         self._add_column_if_missing("channels", "handle", "TEXT")
+        self._add_column_if_missing("channels", "status_version", "INTEGER NOT NULL DEFAULT 0")
         self._add_column_if_missing("videos", "channel_id", "TEXT")
         self._add_column_if_missing("channels", "category", "TEXT")
         self._add_column_if_missing("videos", "category", "TEXT")
+        self._add_column_if_missing("videos", "status_version", "INTEGER NOT NULL DEFAULT 0")
         self._add_column_if_missing("videos", "is_short", "INTEGER DEFAULT 0")
         self._add_column_if_missing("profiles", "avatar_icon", "TEXT")
         self._add_column_if_missing("profiles", "avatar_color", "TEXT")
@@ -191,7 +195,7 @@ class VideoStore:
         self._add_column_if_missing("videos", "download_status", "TEXT DEFAULT ''")
 
     _ALLOWED_TABLES = {"channels", "videos", "watch_log", "settings", "search_log", "word_filters", "profiles"}
-    _ALLOWED_COLUMNS = {"channel_id", "handle", "category", "is_short", "profile_id", "avatar_icon", "avatar_color", "yt_view_count", "resume_seconds", "download_status"}
+    _ALLOWED_COLUMNS = {"channel_id", "handle", "category", "is_short", "status_version", "profile_id", "avatar_icon", "avatar_color", "yt_view_count", "resume_seconds", "download_status"}
 
     def _add_column_if_missing(self, table: str, column: str, col_type: str) -> None:
         """Add a column to a table if it doesn't already exist (migration helper)."""
@@ -238,6 +242,7 @@ class VideoStore:
         self._add_column_if_missing("videos", "yt_view_count", "INTEGER DEFAULT 0")
         self._add_column_if_missing("videos", "resume_seconds", "INTEGER DEFAULT 0")
         self._add_column_if_missing("videos", "download_status", "TEXT DEFAULT ''")
+        self._add_column_if_missing("videos", "status_version", "INTEGER NOT NULL DEFAULT 0")
         # One transaction: a crash between DROP and RENAME must not leave no `videos` table
         self.conn.executescript("""
             BEGIN;
@@ -252,6 +257,7 @@ class VideoStore:
                 status TEXT NOT NULL DEFAULT 'pending',
                 requested_at TEXT NOT NULL DEFAULT (datetime('now')),
                 decided_at TEXT,
+                status_version INTEGER NOT NULL DEFAULT 0,
                 view_count INTEGER DEFAULT 0,
                 last_viewed_at TEXT,
                 channel_id TEXT,
@@ -265,10 +271,10 @@ class VideoStore:
             );
             INSERT OR IGNORE INTO videos_new
                 (id, video_id, title, channel_name, thumbnail_url, duration, status,
-                 requested_at, decided_at, view_count, last_viewed_at,
+                 requested_at, decided_at, status_version, view_count, last_viewed_at,
                  channel_id, category, is_short, resume_seconds, yt_view_count, download_status, profile_id)
             SELECT id, video_id, title, channel_name, thumbnail_url, duration, status,
-                   requested_at, decided_at, view_count, last_viewed_at,
+                   requested_at, decided_at, COALESCE(status_version, 0), view_count, last_viewed_at,
                    channel_id, category, COALESCE(is_short, 0), COALESCE(resume_seconds, 0),
                    COALESCE(yt_view_count, 0), COALESCE(download_status, ''), 'default'
             FROM videos;
@@ -291,14 +297,15 @@ class VideoStore:
                 status TEXT NOT NULL DEFAULT 'allowed',
                 channel_id TEXT,
                 added_at TEXT NOT NULL DEFAULT (datetime('now')),
+                status_version INTEGER NOT NULL DEFAULT 0,
                 handle TEXT,
                 category TEXT,
                 profile_id TEXT NOT NULL DEFAULT 'default',
                 UNIQUE(channel_name, profile_id)
             );
             INSERT OR IGNORE INTO channels_new
-                (id, channel_name, status, channel_id, added_at, handle, category, profile_id)
-            SELECT id, channel_name, status, channel_id, added_at, handle, category, 'default'
+                (id, channel_name, status, channel_id, added_at, status_version, handle, category, profile_id)
+            SELECT id, channel_name, status, channel_id, added_at, COALESCE(status_version, 0), handle, category, 'default'
             FROM channels;
             DROP TABLE channels;
             ALTER TABLE channels_new RENAME TO channels;
@@ -558,7 +565,7 @@ class VideoStore:
                 (video_id, exclude_profile),
             )
             row = cursor.fetchone()
-            return dict(row) if row else None
+            return self._video_row_dict(row) if row else None
 
     # --- Video CRUD ---
 
@@ -591,6 +598,13 @@ class VideoStore:
             self.conn.commit()
             return self._get_video_unlocked(video_id, profile_id)
 
+    @staticmethod
+    def _video_row_dict(row) -> dict:
+        """Return a video row without exposing its internal confirmation version."""
+        result = dict(row)
+        result.pop("status_version", None)
+        return result
+
     def _get_video_unlocked(self, video_id: str, profile_id: str = "default") -> Optional[dict]:
         """Get video by video_id and profile_id (caller must hold _lock)."""
         cursor = self.conn.execute(
@@ -598,12 +612,21 @@ class VideoStore:
             (video_id, profile_id)
         )
         row = cursor.fetchone()
-        return dict(row) if row else None
+        return self._video_row_dict(row) if row else None
 
     def get_video(self, video_id: str, profile_id: str = "default") -> Optional[dict]:
         """Get video by video_id and profile_id."""
         with self._lock:
             return self._get_video_unlocked(video_id, profile_id)
+
+    def get_video_revision(self, video_id: str, profile_id: str = "default") -> int:
+        """Return the database-backed status revision for a video."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status_version FROM videos WHERE video_id = ? AND profile_id = ?",
+                (video_id, profile_id),
+            ).fetchone()
+            return row[0] if row else 0
 
     def save_titles(self, lang: str, titles: dict[str, str]) -> None:
         """Store per-language video titles, replacing any previous value.
@@ -659,7 +682,7 @@ class VideoStore:
                 (encoded_id, profile_id),
             )
             row = cursor.fetchone()
-            return dict(row) if row else None
+            return self._video_row_dict(row) if row else None
 
     def get_by_status(self, status: str, channel_name: str = "", channel_id: str = "",
                       profile_id: str = "default") -> list[dict]:
@@ -682,7 +705,7 @@ class VideoStore:
                     "SELECT * FROM videos WHERE status = ? AND profile_id = ? ORDER BY requested_at DESC",
                     (status, profile_id),
                 )
-            return [dict(row) for row in cursor.fetchall()]
+            return [self._video_row_dict(row) for row in cursor.fetchall()]
 
     def get_denied_video_ids(self, profile_id: str = "default") -> set[str]:
         """Get set of denied/revoked video IDs for a profile."""
@@ -719,7 +742,7 @@ class VideoStore:
                 sql += " LIMIT ? OFFSET ?"
                 row_params.extend([limit, max(0, offset)])
             cursor = self.conn.execute(sql, row_params)
-            return [dict(row) for row in cursor.fetchall()], total
+            return [self._video_row_dict(row) for row in cursor.fetchall()], total
 
     def get_approved(self, profile_id: str = "default") -> list[dict]:
         """Get all approved videos for a profile."""
@@ -759,7 +782,7 @@ class VideoStore:
                 sql += " LIMIT ?"
                 params.append(limit)
             cursor = self.conn.execute(sql, params)
-            return [dict(row) for row in cursor.fetchall()]
+            return [self._video_row_dict(row) for row in cursor.fetchall()]
 
     def get_approved_page(self, page: int = 0, page_size: int = 24,
                           profile_id: str = "default", offset: int | None = None,
@@ -778,7 +801,7 @@ class VideoStore:
                 "ORDER BY requested_at DESC LIMIT ?",
                 (profile_id, limit),
             )
-            return [dict(row) for row in cursor.fetchall()]
+            return [self._video_row_dict(row) for row in cursor.fetchall()]
 
     def search_approved(self, query: str, limit: int = 50, profile_id: str = "default") -> list[dict]:
         """Search approved videos by title or channel name for a profile."""
@@ -818,7 +841,7 @@ class VideoStore:
                 """,
                 (profile_id, limit),
             )
-            return [dict(row) for row in cursor.fetchall()]
+            return [self._video_row_dict(row) for row in cursor.fetchall()]
 
     def get_watch_history_page(self, offset: int = 0, limit: int = 50,
                                profile_id: str = "default") -> tuple[list[dict], int]:
@@ -846,7 +869,7 @@ class VideoStore:
                 """,
                 (profile_id, limit, offset),
             )
-            return [dict(row) for row in cursor.fetchall()], total
+            return [self._video_row_dict(row) for row in cursor.fetchall()], total
 
     def update_status(self, video_id: str, status: str, profile_id: str = "default") -> bool:
         """Update video status for a profile. Returns True if updated."""
@@ -854,7 +877,7 @@ class VideoStore:
             cursor = self.conn.execute(
                 """
                 UPDATE videos
-                SET status = ?, decided_at = datetime('now')
+                SET status = ?, decided_at = datetime('now'), status_version = status_version + 1
                 WHERE video_id = ? AND profile_id = ?
                 """,
                 (status, video_id, profile_id)
@@ -887,24 +910,30 @@ class VideoStore:
             )
             self.conn.commit()
 
+    def _report_cutoff(self, days: int) -> str:
+        """Compute one SQLite cutoff for a report's count and page queries."""
+        return self.conn.execute(
+            "SELECT datetime('now', ?)", (f"-{days} days",)
+        ).fetchone()[0]
+
     def get_recent_searches_page(self, days: int = 7, limit: int = 50,
                                  offset: int = 0, profile_id: str = "default"
                                  ) -> tuple[list[dict], int]:
         """Get a stable page of recent searches and its total."""
-        cutoff = f"-{days} days"
         with self._lock:
+            cutoff_at = self._report_cutoff(days)
             total = self.conn.execute(
                 """SELECT COUNT(*) FROM search_log
-                   WHERE searched_at >= datetime('now', ?) AND profile_id = ?""",
-                (cutoff, profile_id),
+                   WHERE searched_at >= ? AND profile_id = ?""",
+                (cutoff_at, profile_id),
             ).fetchone()[0]
             cursor = self.conn.execute(
                 """SELECT query, result_count, searched_at, profile_id
                    FROM search_log
-                   WHERE searched_at >= datetime('now', ?) AND profile_id = ?
+                   WHERE searched_at >= ? AND profile_id = ?
                    ORDER BY searched_at DESC, id DESC
                    LIMIT ? OFFSET ?""",
-                (cutoff, profile_id, limit, max(0, offset)),
+                (cutoff_at, profile_id, limit, max(0, offset)),
             )
             return [dict(row) for row in cursor.fetchall()], total
 
@@ -961,7 +990,7 @@ class VideoStore:
         """Set a channel's category for a profile."""
         with self._lock:
             cursor = self.conn.execute(
-                "UPDATE channels SET category = ? WHERE "
+                "UPDATE channels SET category = ?, status_version = status_version + 1 WHERE "
                 "(channel_name = ? COLLATE NOCASE OR handle = ? COLLATE NOCASE) AND profile_id = ?",
                 (category, name_or_handle, name_or_handle, profile_id),
             )
@@ -1166,7 +1195,8 @@ class VideoStore:
                    channel_id = COALESCE(?, channel_id),
                    handle = COALESCE(?, handle),
                    category = COALESCE(?, category),
-                   added_at = datetime('now')""",
+                   added_at = datetime('now'),
+                   status_version = channels.status_version + 1""",
                 (name, status, channel_id, handle, category, profile_id,
                  status, channel_id, handle, category),
             )
@@ -1282,7 +1312,7 @@ class VideoStore:
         """Set a channel's channel_id by name for a profile."""
         with self._lock:
             cursor = self.conn.execute(
-                "UPDATE channels SET channel_id = ? WHERE channel_name = ? COLLATE NOCASE "
+                "UPDATE channels SET channel_id = ?, status_version = status_version + 1 WHERE channel_name = ? COLLATE NOCASE "
                 "AND (channel_id IS NULL OR channel_id = '') AND profile_id = ?",
                 (channel_id, channel_name, profile_id),
             )
@@ -1306,7 +1336,7 @@ class VideoStore:
         """Set a channel's handle by name for a profile."""
         with self._lock:
             cursor = self.conn.execute(
-                "UPDATE channels SET handle = ? WHERE channel_name = ? COLLATE NOCASE AND profile_id = ?",
+                "UPDATE channels SET handle = ?, status_version = status_version + 1 WHERE channel_name = ? COLLATE NOCASE AND profile_id = ?",
                 (handle, channel_name, profile_id),
             )
             self.conn.commit()
@@ -1321,16 +1351,44 @@ class VideoStore:
             )
             return [row[0] for row in cursor.fetchall()]
 
+    def get_channel_rows_with_ids(self, status: str, profile_id: str = "default") -> list[dict]:
+        """List complete channel rows, including their stable database row ID."""
+        with self._lock:
+            cursor = self.conn.execute(
+                "SELECT id, channel_name, channel_id, handle, category, profile_id, status, added_at, status_version "
+                "FROM channels WHERE status = ? AND profile_id = ? ORDER BY channel_name",
+                (status, profile_id),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_channel_row_by_id(self, row_id: int) -> Optional[dict]:
+        """Get a channel by its stable database row ID."""
+        with self._lock:
+            cursor = self.conn.execute(
+                "SELECT id, channel_name, channel_id, handle, category, profile_id, status, added_at, status_version "
+                "FROM channels WHERE id = ?",
+                (row_id,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def remove_channel_row(self, row_id: int, profile_id: str = "default") -> bool:
+        """Remove exactly one channel row without accepting a reusable alias."""
+        with self._lock:
+            cursor = self.conn.execute(
+                "DELETE FROM channels WHERE id = ? AND profile_id = ?",
+                (row_id, profile_id),
+            )
+            self.conn.commit()
+            return cursor.rowcount > 0
+
     def get_channels_with_ids(self, status: str,
                               profile_id: str = "default") -> list[tuple[str, Optional[str], Optional[str], Optional[str]]]:
         """List (channel_name, channel_id, handle, category) tuples by status for a profile."""
-        with self._lock:
-            cursor = self.conn.execute(
-                "SELECT channel_name, channel_id, handle, category FROM channels "
-                "WHERE status = ? AND profile_id = ? ORDER BY channel_name",
-                (status, profile_id),
-            )
-            return [(row[0], row[1], row[2], row[3]) for row in cursor.fetchall()]
+        return [
+            (row["channel_name"], row["channel_id"], row["handle"], row["category"])
+            for row in self.get_channel_rows_with_ids(status, profile_id)
+        ]
 
     def is_channel_allowed(self, name: str, channel_id: str = "",
                            profile_id: str = "default") -> bool:
@@ -1415,21 +1473,21 @@ class VideoStore:
                                  offset: int = 0, profile_id: str = "default"
                                  ) -> tuple[list[dict], int]:
         """Get a stable page of recent video requests and its total."""
-        cutoff = f"-{days} days"
         with self._lock:
+            cutoff_at = self._report_cutoff(days)
             total = self.conn.execute(
                 """SELECT COUNT(*) FROM videos
-                   WHERE requested_at >= datetime('now', ?) AND profile_id = ?""",
-                (cutoff, profile_id),
+                   WHERE requested_at >= ? AND profile_id = ?""",
+                (cutoff_at, profile_id),
             ).fetchone()[0]
             cursor = self.conn.execute(
                 """SELECT * FROM videos
-                   WHERE requested_at >= datetime('now', ?) AND profile_id = ?
+                   WHERE requested_at >= ? AND profile_id = ?
                    ORDER BY requested_at DESC, id DESC
                    LIMIT ? OFFSET ?""",
-                (cutoff, profile_id, limit, max(0, offset)),
+                (cutoff_at, profile_id, limit, max(0, offset)),
             )
-            return [dict(row) for row in cursor.fetchall()], total
+            return [self._video_row_dict(row) for row in cursor.fetchall()], total
 
     def get_recent_activity(self, days: int = 7, limit: int = 50,
                             profile_id: str = "default") -> list[dict]:
@@ -1502,7 +1560,7 @@ class VideoStore:
                 "SELECT video_id, profile_id FROM videos WHERE download_status = ? AND status = 'approved'",
                 (status,),
             )
-            return [dict(row) for row in cursor.fetchall()]
+            return [self._video_row_dict(row) for row in cursor.fetchall()]
 
     def is_video_approved_anywhere(self, video_id: str) -> bool:
         """Check if a video is approved in any profile."""

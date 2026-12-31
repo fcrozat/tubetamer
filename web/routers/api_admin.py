@@ -859,13 +859,27 @@ async def admin_starter_import(request: Request, profile_id: str):
         and channel["handle"].casefold() == requested_handle
         and all(channel.get(key) for key in ("name", "channel_id", "handle"))
     ]
+    if len(existing_allowed) > 1:
+        return _error("channel_conflict", 409)
     if len(existing_allowed) == 1:
+        existing = existing_allowed[0]
+        existing_id = existing["channel_id"].casefold()
+        existing_name = existing["name"].casefold()
+        if any(
+            channel["status"] == "blocked" and (
+                (channel["channel_id"] and channel["channel_id"].casefold() == existing_id)
+                or channel["handle"].casefold() == requested_handle
+                or channel["name"].casefold() == existing_name
+            )
+            for channel in channels
+        ):
+            return _error("channel_blocked", 409)
         return {
             "ok": True,
             "profile_id": profile_id,
             "imported": False,
             "already_imported": True,
-            "channel": existing_allowed[0],
+            "channel": existing,
         }
 
     from youtube.extractor import resolve_channel_handle
@@ -884,6 +898,8 @@ async def admin_starter_import(request: Request, profile_id: str):
         return _error("starter_resolution_failed", 502)
     resolved_id = channel_id.casefold()
     resolved_handle = canonical_handle.casefold()
+    if resolved_handle != requested_handle:
+        return _error("starter_resolution_failed", 502)
     resolved_name = name.casefold()
     if any(
         channel["status"] == "blocked" and (
@@ -901,13 +917,14 @@ async def admin_starter_import(request: Request, profile_id: str):
         for channel in channels
     ):
         return _error("channel_conflict", 409)
-    store.add_channel(
+    if not store.add_channel(
         name,
         "allowed",
         channel_id=channel_id,
         handle=canonical_handle,
         category=starter.get("category"),
-    )
+    ):
+        return _error("store_unavailable", 503)
     _invalidate_channel(request.app.state, profile_id)
     return {
         "ok": True,
@@ -1148,6 +1165,10 @@ async def admin_write_time(
 
     fields = body.model_fields_set
     limit_keys = ("daily_limit_minutes", "edu_limit_minutes", "fun_limit_minutes")
+    cleared_limits = {
+        key for key in limit_keys
+        if key in fields and getattr(body, key) is None
+    }
     schedule_keys = ("schedule_start", "schedule_end")
     if body.off:
         if any(key in fields for key in (*limit_keys, *schedule_keys, "bonus_minutes")):
@@ -1183,11 +1204,14 @@ async def admin_write_time(
         # the other mode, including when the request also says ``off``: an
         # empty day override would inherit the global category budgets.
         for key in ("edu_limit_minutes", "fun_limit_minutes"):
-            updates[key] = "0"
+            if key not in cleared_limits:
+                updates[key] = "0"
     elif positive_categories:
         # Category mode replaces the flat daily cap, including for a day
         # override where an empty value would incorrectly inherit that cap.
-        updates["daily_limit_minutes"] = "0"
+        # An explicit null is a clear request and must keep restoring fallback.
+        if "daily_limit_minutes" not in cleared_limits:
+            updates["daily_limit_minutes"] = "0"
 
     schedule_updates: dict[str, str] = {}
     for key in schedule_keys:

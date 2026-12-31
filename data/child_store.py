@@ -169,8 +169,14 @@ class ChildStore:
     def get_channels(self, status):
         return self._store.get_channels(status, profile_id=self.profile_id)
 
+    def get_channel_rows_with_ids(self, status):
+        return self._store.get_channel_rows_with_ids(status, profile_id=self.profile_id)
+
     def get_channels_with_ids(self, status):
         return self._store.get_channels_with_ids(status, profile_id=self.profile_id)
+
+    def remove_channel_row(self, row_id):
+        return self._store.remove_channel_row(row_id, profile_id=self.profile_id)
 
     def is_channel_allowed(self, name, channel_id=""):
         return self._store.is_channel_allowed(name, channel_id, profile_id=self.profile_id)
