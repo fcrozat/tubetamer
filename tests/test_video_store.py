@@ -160,6 +160,48 @@ class TestVideoStoreProfiles:
         assert video_store.get_video("delvid12345", profile_id="del") is None
         assert video_store.get_channels("allowed", profile_id="del") == []
 
+    def test_delete_profile_cascades_only_target_data(self, video_store):
+        video_store.create_profile("del", "Delete Me")
+        video_store.create_profile("keep", "Keep Me")
+        for profile_id, video_id in (("del", "delvid12345"), ("keep", "keepvid12345")):
+            video_store.add_video(video_id, video_id, "Channel", profile_id=profile_id)
+            video_store.add_channel("Channel", "allowed", profile_id=profile_id)
+            video_store.record_watch_seconds(video_id, 30, profile_id=profile_id)
+            video_store.record_search(f"{profile_id} query", 1, profile_id=profile_id)
+            video_store.create_device_token(profile_id, "TV")
+            video_store.set_setting(f"{profile_id}:private_setting", profile_id)
+
+        assert video_store.delete_profile("del") is True
+
+        assert video_store.get_video("delvid12345", profile_id="del") is None
+        assert video_store.get_video_watch_minutes("delvid12345", profile_id="del") == 0
+        assert video_store.get_recent_searches(profile_id="del") == []
+        assert video_store.get_channels("allowed", profile_id="del") == []
+        assert video_store.list_device_tokens(profile_id="del") == []
+        assert video_store.get_setting("del:private_setting", "") == ""
+
+        assert video_store.get_video("keepvid12345", profile_id="keep") is not None
+        assert video_store.get_video_watch_minutes("keepvid12345", profile_id="keep") == 0.5
+        assert len(video_store.get_recent_searches(profile_id="keep")) == 1
+        assert video_store.get_channels("allowed", profile_id="keep") == ["Channel"]
+        assert len(video_store.list_device_tokens(profile_id="keep")) == 1
+        assert video_store.get_setting("keep:private_setting", "") == "keep"
+
+    def test_delete_profile_with_underscore_preserves_other_settings(self, video_store):
+        video_store.create_profile("kid_one", "Kid One")
+        video_store.create_profile("kidXone", "Kid Xone")
+        video_store.set_setting("kid_one:daily_limit_minutes", "30")
+        video_store.set_setting("kidXone:daily_limit_minutes", "60")
+        video_store.set_setting("limit_notified:kid_one:edu", "2026-01-01")
+        video_store.set_setting("limit_notified:kidXone:edu", "2026-01-02")
+
+        assert video_store.delete_profile("kid_one") is True
+
+        assert video_store.get_setting("kid_one:daily_limit_minutes", "") == ""
+        assert video_store.get_setting("limit_notified:kid_one:edu", "") == ""
+        assert video_store.get_setting("kidXone:daily_limit_minutes", "") == "60"
+        assert video_store.get_setting("limit_notified:kidXone:edu", "") == "2026-01-02"
+
     def test_video_isolation_between_profiles(self, video_store):
         video_store.create_profile("p1", "Profile 1")
         video_store.create_profile("p2", "Profile 2")

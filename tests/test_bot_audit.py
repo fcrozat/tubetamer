@@ -5,7 +5,7 @@ import time
 
 from bot.helpers import _channel_md_link, _esc, _md
 from bot.telegram_bot import _PendingWizard
-from tests.test_bot_localization import _DummyUpdate, _make_bot
+from tests.test_bot_localization import _DummyQuery, _DummyUpdate, _make_bot
 
 ADMIN = -100123456
 
@@ -43,6 +43,22 @@ def test_child_add_with_spaced_name_and_pin(tmp_path):
         asyncio.run(bot._child_add(_admin_update("/child add"), ["Mary", "Jane", "1234"]))
         profile = store.get_profile("maryjane")
         assert profile["display_name"] == "Mary Jane" and profile["pin"] == "1234"
+    finally:
+        store.close()
+
+
+def test_child_delete_notifies_cache_invalidation_for_target_profile(tmp_path):
+    bot, store = _make_bot(tmp_path, locale="en")
+    try:
+        store.create_profile("sibling", "Sibling")
+        calls = []
+        bot.on_channel_change = lambda profile_id="": calls.append(profile_id)
+        query = _DummyQuery()
+
+        asyncio.run(bot._cb_child_delete_confirm(query, "sibling"))
+
+        assert calls == ["sibling"]
+        assert store.get_profile("sibling") is None
     finally:
         store.close()
 
