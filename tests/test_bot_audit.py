@@ -16,6 +16,18 @@ def _admin_update(text: str) -> _DummyUpdate:
     return update
 
 
+async def _confirm_latest(bot, update):
+    markup = update.message.replies[-1][1]["reply_markup"]
+    confirm_data = next(
+        button.callback_data
+        for row in markup.inline_keyboard for button in row
+        if button.callback_data.endswith(":confirm")
+    )
+    query = _DummyQuery(chat_id=ADMIN)
+    await bot._cb_confirmation(query, confirm_data.split(":")[1], "confirm")
+    await asyncio.sleep(0)
+
+
 def test_esc_keeps_user_text_literal():
     assert _esc("Mr. Beast_x [a](b) -1") == r"Mr\. Beast\_x \[a\]\(b\) \-1"
     assert _md("**" + _esc("Mr. Beast") + "**") == r"*Mr\. Beast*"
@@ -105,8 +117,9 @@ def test_revoke_command_removes_file_only_when_no_other_profile_has_it(tmp_path)
     bot, store, calls = _revoke_setup(tmp_path, other_approved=False)
     try:
         async def run():
-            await bot._cmd_revoke(_admin_update("/revoke_revokevid01"), None)
-            await asyncio.sleep(0)
+            update = _admin_update("/revoke_revokevid01")
+            await bot._cmd_revoke(update, None)
+            await _confirm_latest(bot, update)
         asyncio.run(run())
         assert "change" in calls and ("revoke", "revokevid01") in calls
     finally:
@@ -117,8 +130,9 @@ def test_revoke_command_keeps_file_another_profile_still_has(tmp_path):
     bot, store, calls = _revoke_setup(tmp_path, other_approved=True)
     try:
         async def run():
-            await bot._cmd_revoke(_admin_update("/revoke_revokevid01"), None)
-            await asyncio.sleep(0)
+            update = _admin_update("/revoke_revokevid01")
+            await bot._cmd_revoke(update, None)
+            await _confirm_latest(bot, update)
         asyncio.run(run())
         assert "change" in calls and ("revoke", "revokevid01") not in calls
     finally:

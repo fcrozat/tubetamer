@@ -248,6 +248,21 @@ class ApprovalMixin:
             await query.answer(self.tr("Failed to delete profile."))
 
     async def _cb_video_action(self, query, action: str, profile_id: str, video_id: str) -> None:
+        """Ask before revoking; other video actions retain their existing behavior."""
+        if action == "revoke" and re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
+            video = self._child_store(profile_id).get_video(video_id)
+            if video and video["status"] == "approved":
+                token = self._new_confirmation(
+                    query.message.chat_id, "video_revoke", ("revoke", profile_id, video_id),
+                )
+                prompt = self.tr("Revoke approval for **{title}**?", title=_esc(video["title"]))
+                await self._edit_card(query, _md(prompt), self._confirmation_keyboard(token))
+                return
+        await self._apply_video_action(query, action, profile_id, video_id)
+
+    async def _apply_video_action(
+        self, query, action: str, profile_id: str, video_id: str, command: bool = False,
+    ) -> None:
         """Handle approve/deny/revoke/allowchan/blockchan/setcat actions on a video."""
         if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
             await query.answer(self.tr("Invalid callback."))
@@ -369,6 +384,17 @@ class ApprovalMixin:
               and not self.video_store.find_video_approved_for_others(video_id, profile_id)):
             # The file is shared by all profiles: keep it while another still has it approved
             spawn(self.on_video_revoke(video_id))
+
+        if command and action == "revoke":
+            await _edit_msg(
+                query,
+                _md(self.tr(
+                    "Approval removed: {title}\nThe video is no longer watchable.",
+                    title=_esc(video["title"]),
+                )),
+                None,
+            )
+            return
 
         channel_link = _channel_md_link(video['channel_name'], video.get('channel_id'))
         result_text = _md(

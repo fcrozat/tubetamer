@@ -218,33 +218,25 @@ class ChannelMixin:
         await self._channel_remove(update, args, "unblock", store=store)
 
     async def _channel_remove(self, update: Update, args: list[str], verb: str, store=None) -> None:
-        """Remove a channel from allow/block list."""
+        """Ask for confirmation before removing a channel from allow/block list."""
         s = store or self.video_store
         pid = getattr(s, 'profile_id', 'default')
         if not args:
             await update.effective_message.reply_text(self.tr("Usage: /channel {verb} <channel name>", verb=verb))
             return
         channel = " ".join(args)
-        # Look up channel_id before removing (remove_channel deletes the row)
-        ch_id = ""
-        status = "allowed" if verb == "unallow" else "blocked"
-        for name, cid, _h, _c in s.get_channels_with_ids(status):
-            if name.lower() == channel.lower():
-                ch_id = cid or ""
-                break
-        if s.remove_channel(channel):
-            if verb == "unallow":
-                deleted = s.delete_channel_videos(channel, channel_id=ch_id)
-            else:
-                deleted = 0
-            if self.on_channel_change:
-                self.on_channel_change(pid)
-            label = "Removed from allowlist" if verb == "unallow" else "Unblocked"
-            extra = self.tr(" Deleted {count} {word} from catalog.",
-                            count=deleted, word=self.tr("video") if deleted == 1 else self.tr("videos")) if deleted else ""
-            await update.effective_message.reply_text(self.tr("{label}: {channel}.{extra}", label=self.tr(label), channel=channel, extra=extra))
-        else:
+        target = self._channel_removal_target(s, verb, channel)
+        if target is None:
             await update.effective_message.reply_text(self.tr("Channel not in list: {channel}. Use /channel to see all channels.", channel=channel))
+            return
+        name, ch_id = target[0], target[1] or ""
+        token = self._new_confirmation(
+            update.effective_chat.id, "channel_remove", (verb, pid, name, ch_id, True),
+        )
+        prompt = self._channel_removal_prompt(verb, name)
+        await update.effective_message.reply_text(
+            _md(prompt), parse_mode=MD2, reply_markup=self._confirmation_keyboard(token),
+        )
 
     async def _channel_set_cat(self, update: Update, args: list[str], store=None) -> None:
         """Handle /channel cat <name> edu|fun."""
@@ -421,37 +413,83 @@ class ChannelMixin:
             except Exception:
                 pass
 
-    async def _cb_channel_remove(self, query, action: str, profile_id: str, ch_name: str) -> None:
-        """Handle unallow/unblock inline button press."""
-        cs = self._child_store(profile_id)
-        # Resolve possibly-truncated callback name to full channel name
-        ch_id = ""
+    def _channel_removal_target(self, cs, action: str, ch_name: str):
+        """Resolve a callback target without changing any channel state."""
         ch_rows = cs.get_channels_with_ids(
             "allowed" if action == "unallow" else "blocked"
         )
-        resolved_name = ch_name
-        for name, cid, _h, _c in ch_rows:
-            if name.lower() == ch_name.lower():
-                resolved_name = name
-                ch_id = cid or ""
-                break
-        else:
-            # Exact match failed — try prefix match (truncated callback_data)
-            # Only a name cut at the callback_data limit may be completed, and only
-            # when it is unambiguous, so a stale button never removes another channel.
-            matches = [(name, cid) for name, cid, _h, _c in ch_rows
-                       if name.lower().startswith(ch_name.lower())]
-            if len(ch_name.encode()) >= 40 and len(matches) == 1:
-                resolved_name, ch_id = matches[0][0], matches[0][1] or ""
-        if cs.remove_channel(resolved_name):
+        for row in ch_rows:
+            if row[0].lower() == ch_name.lower():
+                return row
+        # A long callback may contain a truncated channel name.  Complete it
+        # only when exactly one current channel matches.
+        if len(ch_name.encode()) >= 40:
+            matches = [row for row in ch_rows if row[0].lower().startswith(ch_name.lower())]
+            if len(matches) == 1:
+                return matches[0]
+        # Preserve support for callbacks containing a handle or channel ID.
+        for row in ch_rows:
+            if ((row[2] and row[2].lower() == ch_name.lower())
+                    or (row[1] and row[1] == ch_name)):
+                return row
+        return None
+
+    def _channel_removal_prompt(self, action: str, name: str) -> str:
+        if action == "unallow":
+            return self.tr(
+                "Remove **{channel}** from the allowlist? Videos from this channel will be deleted from the catalog.",
+                channel=_esc(name),
+            )
+        return self.tr("Unblock **{channel}**?", channel=_esc(name))
+
+    async def _cb_channel_remove(self, query, action: str, profile_id: str, ch_name: str) -> None:
+        """Ask for confirmation before unallow/unblock inline actions."""
+        cs = self._child_store(profile_id)
+        target = self._channel_removal_target(cs, action, ch_name)
+        if target is None:
+            _answer_bg(query, self.tr("Not found: {name}", name=ch_name))
+            return
+        name, ch_id = target[0], target[1] or ""
+        token = self._new_confirmation(
+            query.message.chat_id, "channel_remove", (action, profile_id, name, ch_id),
+        )
+        prompt = self._channel_removal_prompt(action, name)
+        await _edit_msg(
+            query, _md(prompt), self._confirmation_keyboard(token), disable_preview=True,
+        )
+
+    async def _apply_channel_remove(
+        self, query, action: str, profile_id: str, ch_name: str, ch_id: str,
+        command: bool = False,
+    ) -> None:
+        """Apply a confirmed removal only if the original target is unchanged."""
+        cs = self._child_store(profile_id)
+        target = self._channel_removal_target(cs, action, ch_name)
+        if (target is None or target[0].lower() != ch_name.lower()
+                or (target[1] or "") != ch_id):
+            _answer_bg(query, self.tr("Not found: {name}", name=ch_name))
+            return
+        name, ch_id = target[0], target[1] or ""
+        if cs.remove_channel(name, channel_id=ch_id):
+            deleted = 0
             if action == "unallow":
-                cs.delete_channel_videos(resolved_name, channel_id=ch_id)
+                deleted = cs.delete_channel_videos(name, channel_id=ch_id)
             if self.on_channel_change:
                 self.on_channel_change(profile_id)
-            _answer_bg(query, self.tr("Removed: {name}", name=resolved_name))
-            await self._update_channel_list_message(query, profile_id=profile_id)
+            _answer_bg(query, self.tr("Removed: {name}", name=name))
+            if command:
+                label = "Removed from allowlist" if action == "unallow" else "Unblocked"
+                extra = self.tr(" Deleted {count} {word} from catalog.",
+                                count=deleted, word=self.tr("video") if deleted == 1 else self.tr("videos")) if deleted else ""
+                await _edit_msg(
+                    query,
+                    _md(self.tr("{label}: {channel}.{extra}", label=self.tr(label), channel=_esc(name), extra=extra)),
+                    None,
+                )
+            else:
+                await self._update_channel_list_message(query, profile_id=profile_id)
         else:
-            _answer_bg(query, self.tr("Not found: {name}", name=resolved_name))
+            _answer_bg(query, self.tr("Not found: {name}", name=name))
 
     async def _update_channel_list_message(self, query, profile_id: str = "default") -> None:
         """Refresh back to channel menu after unallow/unblock."""

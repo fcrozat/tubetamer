@@ -22,6 +22,7 @@ from bot.helpers import (
 from bot.callback_router import CallbackRoute, match_route
 from bot.activity import ActivityMixin
 from bot.approval import ApprovalMixin
+from bot.confirmations import ConfirmationMixin
 from bot.channels import ChannelMixin
 from bot.commands import CommandsMixin
 from bot.setup import SetupMixin
@@ -61,7 +62,7 @@ class _PendingWizard(dict):
         return state
 
 
-class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, CommandsMixin, ActivityMixin):
+class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, CommandsMixin, ActivityMixin, ConfirmationMixin):
     """Telegram bot for parent video approval."""
 
     def __init__(self, bot_token: str, admin_chat_id: str, video_store, config=None,
@@ -76,6 +77,7 @@ class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, Comm
         self._app = None
         self._pending_wizard = _PendingWizard()  # chat_id -> wizard state for custom input
         self._pending_cmd: dict[int, dict] = {}  # chat_id -> pending child-scoped command
+        self._pending_confirmations: dict[str, dict] = {}
         self.on_channel_change = None  # callback when channel lists change
         self.on_video_change = None  # callback when video status changes
         self.on_video_approve = None  # callback(video_id, profile_id) when video is approved
@@ -419,6 +421,8 @@ class TubeTamerBot(SetupMixin, ApprovalMixin, ChannelMixin, TimeLimitMixin, Comm
         # Approval / child management
         CallbackRoute("child_sel",       "_cb_child_select",        min_parts=2, answer="", pass_update=True),
         CallbackRoute("child_del",       "_cb_child_delete_confirm", min_parts=2, answer=""),
+        CallbackRoute("confirm",         "_cb_confirmation",        min_parts=3, max_parts=3, answer=None,
+                       constraints={2: frozenset({"confirm", "cancel"})}),
         CallbackRoute("autoapprove",     "_cb_auto_approve",        min_parts=3, answer="Auto-approved!"),
         CallbackRoute("resend",          "_cb_resend",              min_parts=3, answer=None),
         CallbackRoute("dev_revoke",      "_cb_device_revoke",       min_parts=2, answer=None, int_parts=frozenset({1})),

@@ -40,6 +40,12 @@ After approval, two buttons remain:
 - **Revoke** — revoke approval (video becomes denied)
 - **→ Edu** / **→ Fun** — toggle the video's category without revoking
 
+### Confirming destructive actions
+
+Video revoke (the **Revoke** button or `/revoke_<video_id>`), channel unallow/unblock (buttons or commands), and device revoke now ask for **Confirm** or **Cancel** before changing anything. **Cancel** leaves the existing state untouched.
+
+Confirmation buttons expire after five minutes and are single-use. Expired, invalid, replayed, or stale callbacks are harmless and never apply the action twice. The existing admin-only authorization is unchanged. Profile deletion and time-mode switching keep their existing confirmation flows.
+
 ## Channel Management
 
 Allowed channels auto-approve all future videos from that channel. Blocked channels auto-deny. Each allowed channel has a category (edu or fun) that determines which time budget it counts against.
