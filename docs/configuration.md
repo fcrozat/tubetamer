@@ -86,6 +86,61 @@ Approved-video reads use `GET /api/v1/admin/profiles/{profile_id}/videos/approve
 `GET /api/v1/admin/profiles/{profile_id}/approved-videos` is a supported alias
 with the same `q`, `limit`, and `offset` parameters and response contract.
 
+#### Paginated profile reports
+
+The following read-only routes all require the dedicated admin bearer token;
+child profile cookies and device tokens are not accepted. `profile_id` is an
+exact profile scope, not a filter that can be overridden by the caller.
+
+| Route | Optional query parameters | Rows and stable order |
+| --- | --- | --- |
+| `GET /api/v1/admin/profiles/{profile_id}/activity` | `days` (integer, default `7`, range `1..365`); `limit` (default `50`, range `1..200`); `offset` (default `0`, range `0..100000`) | Video requests whose `requested_at` is within the rolling `days` window, ordered by `requested_at DESC, id DESC`. |
+| `GET /api/v1/admin/profiles/{profile_id}/watch-history` | `limit` (default `50`, range `1..200`); `offset` (default `0`, range `0..100000`) | Approved videos with a `last_viewed_at`, ordered by `last_viewed_at DESC, requested_at DESC, id DESC`. |
+| `GET /api/v1/admin/profiles/{profile_id}/search-history` | `days` (integer, default `7`, range `1..365`); `limit` (default `50`, range `1..200`); `offset` (default `0`, range `0..100000`) | Searches whose `searched_at` is within the rolling `days` window, ordered by `searched_at DESC, id DESC`. |
+
+The `days` windows use the same UTC SQLite `datetime('now', ...)` semantics as
+the existing activity/search reports. The `id` tie-breaker makes pages stable
+when timestamps are equal. These reads do not prune data or change the existing
+watch/search retention settings.
+
+Every successful response has this envelope (`days` is present only on
+`activity` and `search-history`):
+
+```json
+{
+  "ok": true,
+  "profile_id": "default",
+  "days": 7,
+  "items": [],
+  "total": 0,
+  "count": 0,
+  "limit": 50,
+  "offset": 0,
+  "has_more": false
+}
+```
+
+`total` is the number of rows matching the profile and optional `days` filter
+before pagination; `count` is the number of returned items. `has_more` is true
+when `offset + count < total`. Item fields are allowlisted:
+
+- **activity:** `video_id`, `title`, `channel_name`, `channel_id`, `status`,
+  `category`, `requested_at`, `decided_at`, `duration`, `is_short`,
+  `profile_id`, and `view_count`.
+- **watch-history:** `video_id`, `title`, `channel_name`, `channel_id`, `status`,
+  `category`, `requested_at`, `decided_at`, `duration`, `is_short`, `profile_id`,
+  `view_count`, `last_viewed_at`, and `download_status`.
+- **search-history:** `query`, `result_count`, `searched_at`, and `profile_id`.
+
+Profile PINs, device tokens/token hashes, session secrets, API secrets, and raw
+store rows are never returned.
+
+Errors are JSON: `401 {"error":"invalid_token"}` for missing, invalid, or
+non-admin credentials; `404 {"error":"profile_not_found"}` for an unknown
+profile; `503 {"error":"store_unavailable"}` when the store is unavailable;
+and `422` with FastAPI's standard `{"detail": [...]}` validation body for values
+outside the documented query parameter bounds or with the wrong type.
+
 Channel removal uses `channel_id` as the canonical JSON identifier, for example
 `DELETE /api/v1/admin/profiles/{profile_id}/channels` with
 `{"channel_id": "UC..."}` or `POST .../channels/remove` with the same body.

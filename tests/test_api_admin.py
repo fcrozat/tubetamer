@@ -1481,3 +1481,262 @@ def test_extended_routes_require_dedicated_bearer_auth(client, store):
 
     _cookie_login(client)
     assert client.get("/api/v1/admin/word-filters").status_code == 401
+
+
+def test_admin_activity_report_is_stable_paginated_and_profile_scoped(client, store):
+    video_ids = ["actvid00001", "actvid00002", "actvid00003"]
+    for video_id in video_ids:
+        ChildStore(store, "default").add_video(video_id, video_id, "Activity Channel")
+    ChildStore(store, "bob").add_video("actbob000001", "Bob only", "Bob Channel")
+    store.conn.execute(
+        "UPDATE videos SET requested_at = datetime('now')"
+    )
+    store.conn.commit()
+
+    path = "/api/v1/admin/profiles/default/activity?days=7&limit=2"
+    first = client.get(path, headers=_auth())
+    second = client.get(path + "&offset=2", headers=_auth())
+    all_items = client.get(
+        "/api/v1/admin/profiles/default/activity?days=7&limit=10", headers=_auth()
+    )
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert all_items.status_code == 200, all_items.text
+    first_body = first.json()
+    second_body = second.json()
+    assert first_body["total"] == 3
+    assert first_body["count"] == 2
+    assert first_body["limit"] == 2
+    assert first_body["offset"] == 0
+    assert first_body["has_more"] is True
+    assert second_body["total"] == 3
+    assert second_body["count"] == 1
+    assert second_body["offset"] == 2
+    assert second_body["has_more"] is False
+    paged_ids = [
+        row["video_id"]
+        for body in (first_body, second_body)
+        for row in body["items"]
+    ]
+    assert paged_ids == [row["video_id"] for row in all_items.json()["items"]]
+    assert len(paged_ids) == len(set(paged_ids)) == 3
+    assert set(paged_ids) == set(video_ids)
+    assert "actbob000001" not in paged_ids
+    assert all(row["profile_id"] == "default" for row in all_items.json()["items"])
+    assert PIN not in first.text and OTHER_PIN not in first.text
+    assert ADMIN_TOKEN not in first.text
+
+
+def test_admin_watch_history_is_stable_paginated_and_profile_scoped(client, store):
+    video_ids = ["watchvid0001", "watchvid0002", "watchvid0003"]
+    for video_id in video_ids:
+        child = ChildStore(store, "default")
+        child.add_video(video_id, video_id, "Watch Channel")
+        child.update_status(video_id, "approved")
+        child.record_view(video_id)
+    other = ChildStore(store, "bob")
+    other.add_video("watchbob00001", "Bob only", "Bob Channel")
+    other.update_status("watchbob00001", "approved")
+    other.record_view("watchbob00001")
+    store.conn.execute(
+        "UPDATE videos SET last_viewed_at = datetime('now'), requested_at = datetime('now')"
+    )
+    store.conn.commit()
+
+    path = "/api/v1/admin/profiles/default/watch-history?limit=2"
+    first = client.get(path, headers=_auth())
+    second = client.get(path + "&offset=2", headers=_auth())
+    all_items = client.get(
+        "/api/v1/admin/profiles/default/watch-history?limit=10", headers=_auth()
+    )
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert all_items.status_code == 200, all_items.text
+    first_body = first.json()
+    second_body = second.json()
+    assert first_body["total"] == 3
+    assert first_body["count"] == 2
+    assert first_body["limit"] == 2
+    assert first_body["offset"] == 0
+    assert first_body["has_more"] is True
+    assert second_body["total"] == 3
+    assert second_body["count"] == 1
+    assert second_body["offset"] == 2
+    assert second_body["has_more"] is False
+    paged_ids = [
+        row["video_id"]
+        for body in (first_body, second_body)
+        for row in body["items"]
+    ]
+    assert paged_ids == [row["video_id"] for row in all_items.json()["items"]]
+    assert paged_ids == list(reversed(video_ids))
+    assert len(paged_ids) == len(set(paged_ids)) == 3
+    assert "watchbob00001" not in paged_ids
+    assert all(row["profile_id"] == "default" for row in all_items.json()["items"])
+    assert all(row["last_viewed_at"] for row in all_items.json()["items"])
+    assert PIN not in first.text and OTHER_PIN not in first.text
+    assert ADMIN_TOKEN not in first.text
+
+
+def test_admin_search_history_is_stable_paginated_and_profile_scoped(client, store):
+    queries = ["first query", "second query", "third query"]
+    for index, query in enumerate(queries, start=1):
+        ChildStore(store, "default").record_search(query, index)
+    ChildStore(store, "bob").record_search("bob private query", 99)
+    store.conn.execute("UPDATE search_log SET searched_at = datetime('now')")
+    store.conn.commit()
+
+    path = "/api/v1/admin/profiles/default/search-history?days=7&limit=2"
+    first = client.get(path, headers=_auth())
+    second = client.get(path + "&offset=2", headers=_auth())
+    all_items = client.get(
+        "/api/v1/admin/profiles/default/search-history?days=7&limit=10", headers=_auth()
+    )
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert all_items.status_code == 200, all_items.text
+    first_body = first.json()
+    second_body = second.json()
+    assert first_body["total"] == 3
+    assert first_body["count"] == 2
+    assert first_body["limit"] == 2
+    assert first_body["offset"] == 0
+    assert first_body["has_more"] is True
+    assert second_body["total"] == 3
+    assert second_body["count"] == 1
+    assert second_body["offset"] == 2
+    assert second_body["has_more"] is False
+    paged_queries = [
+        row["query"]
+        for body in (first_body, second_body)
+        for row in body["items"]
+    ]
+    assert paged_queries == list(reversed(queries))
+    assert paged_queries == [row["query"] for row in all_items.json()["items"]]
+    assert len(paged_queries) == len(set(paged_queries)) == 3
+    assert "bob private query" not in paged_queries
+    assert all(row["profile_id"] == "default" for row in all_items.json()["items"])
+    assert [row["result_count"] for row in all_items.json()["items"]] == [3, 2, 1]
+    assert PIN not in first.text and OTHER_PIN not in first.text
+    assert ADMIN_TOKEN not in first.text
+
+
+@pytest.mark.parametrize("suffix", ("activity", "watch-history", "search-history"))
+def test_admin_report_routes_require_auth_and_existing_profile(client, store, suffix):
+    path = f"/api/v1/admin/profiles/default/{suffix}"
+    child_token, _ = store.create_device_token("default", "TV")
+
+    for headers in ({}, _auth("wrong"), _auth(child_token)):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 401, response.text
+        assert response.json() == {"error": "invalid_token"}
+    # Authentication runs before query validation, including for embedded apps.
+    assert client.get(path + "?limit=0").status_code == 401
+
+    _cookie_login(client)
+    assert client.get(path).status_code == 401
+    missing = client.get(
+        f"/api/v1/admin/profiles/missing/{suffix}", headers=_auth()
+    )
+    assert missing.status_code == 404, missing.text
+    assert missing.json() == {"error": "profile_not_found"}
+
+
+@pytest.mark.parametrize("suffix", ("activity", "watch-history", "search-history"))
+def test_admin_report_defaults_and_query_validation(client, suffix):
+    path = f"/api/v1/admin/profiles/default/{suffix}"
+    response = client.get(path, headers=_auth())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["items"] == []
+    assert body["total"] == body["count"] == 0
+    assert body["limit"] == 50
+    assert body["offset"] == 0
+    assert body["has_more"] is False
+    if suffix in ("activity", "search-history"):
+        assert body["days"] == 7
+
+    for query in ("limit=0", "limit=201", "offset=-1", "offset=100001"):
+        invalid = client.get(path + "?" + query, headers=_auth())
+        assert invalid.status_code == 422, (query, invalid.text)
+    if suffix in ("activity", "search-history"):
+        for query in ("days=0", "days=366", "days=not-a-number"):
+            invalid = client.get(path + "?" + query, headers=_auth())
+            assert invalid.status_code == 422, (query, invalid.text)
+
+
+def test_admin_days_filters_are_read_only(client, store):
+    child = ChildStore(store, "default")
+    child.add_video("recentact001", "Recent", "Activity Channel")
+    child.add_video("oldact000001", "Old", "Activity Channel")
+    child.record_search("recent search", 1)
+    child.record_search("old search", 2)
+    store.conn.execute(
+        """UPDATE videos SET requested_at =
+           CASE WHEN video_id = 'oldact000001'
+                THEN datetime('now', '-30 days') ELSE datetime('now') END
+           WHERE profile_id = 'default'"""
+    )
+    store.conn.execute(
+        """UPDATE search_log SET searched_at =
+           CASE WHEN query = 'old search'
+                THEN datetime('now', '-30 days') ELSE datetime('now') END
+           WHERE profile_id = 'default'"""
+    )
+    store.conn.commit()
+
+    for suffix in ("activity", "search-history"):
+        path = f"/api/v1/admin/profiles/default/{suffix}"
+        default = client.get(path, headers=_auth())
+        month = client.get(path + "?days=30", headers=_auth())
+        assert default.status_code == 200, default.text
+        assert month.status_code == 200, month.text
+        assert default.json()["total"] == 1
+        assert month.json()["total"] == 2
+        assert month.json()["days"] == 30
+
+    # Reads and day filters do not prune old rows or alter retention.
+    assert store.get_video("oldact000001", profile_id="default") is not None
+    assert any(
+        row["query"] == "old search"
+        for row in child.get_recent_searches(days=365)
+    )
+
+
+def test_admin_report_items_are_allowlisted(client, store, monkeypatch):
+    secrets = {"pin": PIN, "token_hash": "hash-secret", "session_secret": "session-secret"}
+    video = {
+        "video_id": "safevid00001", "title": "Safe", "channel_name": "Channel",
+        "status": "approved", "requested_at": "2026-01-01 00:00:00",
+        "last_viewed_at": "2026-01-01 00:00:00", "profile_id": "default",
+        **secrets,
+    }
+    search = {
+        "query": "safe query", "result_count": 1,
+        "searched_at": "2026-01-01 00:00:00", "profile_id": "default",
+        **secrets,
+    }
+    monkeypatch.setattr(
+        ChildStore, "get_recent_activity_page",
+        lambda self, **kwargs: ([video], 1),
+    )
+    monkeypatch.setattr(
+        ChildStore, "get_watch_history_page",
+        lambda self, **kwargs: ([video], 1),
+    )
+    monkeypatch.setattr(
+        ChildStore, "get_recent_searches_page",
+        lambda self, **kwargs: ([search], 1),
+    )
+
+    for suffix in ("activity", "watch-history", "search-history"):
+        response = client.get(
+            f"/api/v1/admin/profiles/default/{suffix}", headers=_auth()
+        )
+        assert response.status_code == 200, response.text
+        assert not (set(response.json()["items"][0]) & set(secrets))
+        for value in secrets.values():
+            assert value not in response.text

@@ -31,7 +31,11 @@ Contract (all routes require the dedicated admin bearer credential):
   ``POST``/``PUT .../time/bonus`` adds today's bonus.  Approved videos are
   available from ``GET .../videos/approved``; the supported alias is
   ``GET .../approved-videos``. Both accept ``q``, ``limit`` and ``offset``.
-  Channel category and removal actions are under ``.../channels/{channel}``.
+  Profile report reads are available at ``.../activity`` (recent requests),
+  ``.../watch-history`` (stable watch pages), and ``.../search-history``
+  (recent searches); all accept ``limit``/``offset``, and the first and last
+  also accept ``days``. Channel category and removal actions are under
+  ``.../channels/{channel}``.
   Removal uses ``channel_id`` as the canonical JSON identifier (also accepted
   in the path). The legacy JSON keys ``name``, ``channel`` and ``handle`` are
   supported aliases; when combined, they must identify the same unique channel.
@@ -1032,6 +1036,106 @@ async def admin_write_time(
     if bonus is not None:
         result["bonus"] = bonus
     return result
+
+
+@router.get("/profiles/{profile_id}/search-history")
+async def admin_profile_search_history(
+    request: Request,
+    profile_id: str,
+    days: int = Query(7, ge=1, le=365),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=100000),
+):
+    """Recent searches for one profile, newest first."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    rows, total = store.get_recent_searches_page(
+        days=days, limit=limit, offset=offset
+    )
+    items = [
+        {
+            "query": row.get("query") or "",
+            "result_count": int(row.get("result_count") or 0),
+            "searched_at": row.get("searched_at") or "",
+            "profile_id": row.get("profile_id") or profile_id,
+        }
+        for row in rows
+    ]
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "days": days,
+        "items": items,
+        "total": total,
+        "count": len(items),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(items) < total,
+    }
+
+
+@router.get("/profiles/{profile_id}/watch-history")
+async def admin_profile_watch_history(
+    request: Request,
+    profile_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=100000),
+):
+    """Stable paginated watch history for one profile."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    rows, total = store.get_watch_history_page(limit=limit, offset=offset)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "items": [_approved_video(row, profile_id) for row in rows],
+        "total": total,
+        "count": len(rows),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < total,
+    }
+
+
+@router.get("/profiles/{profile_id}/activity")
+async def admin_profile_activity(
+    request: Request,
+    profile_id: str,
+    days: int = Query(7, ge=1, le=365),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=100000),
+):
+    """Recent video requests for one profile, newest first."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    rows, total = store.get_recent_activity_page(
+        days=days, limit=limit, offset=offset
+    )
+    items = []
+    for row in rows:
+        item = _video(row, profile_id)
+        item["view_count"] = int(row.get("view_count") or 0)
+        items.append(item)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "days": days,
+        "items": items,
+        "total": total,
+        "count": len(items),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(items) < total,
+    }
 
 
 @router.get("/profiles/{profile_id}/videos/approved")

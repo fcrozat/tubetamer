@@ -93,6 +93,11 @@ class ChildStore:
     def get_recent_searches(self, days=7, limit=50):
         return self._store.get_recent_searches(days, limit, profile_id=self.profile_id)
 
+    def get_recent_searches_page(self, days=7, limit=50, offset=0):
+        return self._store.get_recent_searches_page(
+            days, limit, offset, profile_id=self.profile_id
+        )
+
     def record_watch_seconds(self, video_id, seconds):
         return self._store.record_watch_seconds(video_id, seconds, profile_id=self.profile_id)
 
@@ -181,6 +186,11 @@ class ChildStore:
 
     def get_recent_activity(self, days=7, limit=50):
         return self._store.get_recent_activity(days, limit, profile_id=self.profile_id)
+
+    def get_recent_activity_page(self, days=7, limit=50, offset=0):
+        return self._store.get_recent_activity_page(
+            days, limit, offset, profile_id=self.profile_id
+        )
 
     def get_stats(self):
         return self._store.get_stats(profile_id=self.profile_id)
