@@ -21,8 +21,11 @@ Contract (all routes require the dedicated admin bearer credential):
   PINs are write-only: ``PUT``/``POST /profiles/{profile_id}/pin`` sets one
   and ``DELETE`` clears it.
 * ``GET``, ``POST`` and ``DELETE /api/v1/admin/word-filters`` list, add and
-  remove global filters.  ``GET``, ``PUT``, ``PATCH`` and ``POST
-  /profiles/{profile_id}/settings`` read or write Shorts/autoload overrides.
+  remove global filters.  ``/api/v1/admin/filters`` is a supported alias for
+  every operation, including ``/{word}`` and ``/remove`` removal forms; all
+  routes require the same dedicated authentication.  ``GET``, ``PUT``,
+  ``PATCH`` and ``POST /profiles/{profile_id}/settings`` read or write
+  Shorts/autoload overrides.
 * ``GET``/``PUT``/``PATCH``/``POST /profiles/{profile_id}/time`` and the same
   methods under ``/time/{day}`` read/write limits, schedules and day overrides;
   ``POST``/``PUT .../time/bonus`` adds today's bonus.  Approved videos are
@@ -691,6 +694,7 @@ async def admin_snapshot(request: Request):
 @router.get("/word-filters")
 @router.get("/filters")
 async def admin_word_filters(request: Request):
+    """List global word filters. ``/filters`` is a supported alias for ``/word-filters``."""
     if not _admin_authorized(request):
         return _unauthorized()
     video_store = getattr(request.app.state, "video_store", None)
@@ -703,6 +707,7 @@ async def admin_word_filters(request: Request):
 @router.post("/word-filters")
 @router.post("/filters")
 async def admin_add_word_filter(request: Request, body: WordFilterBody):
+    """Add a global word filter. ``/filters`` is a supported alias for ``/word-filters``."""
     if not _admin_authorized(request):
         return _unauthorized()
     video_store = getattr(request.app.state, "video_store", None)
@@ -744,18 +749,21 @@ async def _remove_word_filter(request: Request, word: str):
 @router.delete("/word-filters/{word}")
 @router.delete("/filters/{word}")
 async def admin_remove_word_filter(request: Request, word: str):
+    """Remove by path. ``/filters/{word}`` is a supported alias for ``/word-filters/{word}``."""
     return await _remove_word_filter(request, word)
 
 
 @router.delete("/word-filters")
 @router.delete("/filters")
 async def admin_remove_word_filter_body(request: Request, body: WordFilterBody):
+    """Remove from a JSON body. ``/filters`` is a supported alias for ``/word-filters``."""
     return await _remove_word_filter(request, body.word)
 
 
 @router.post("/word-filters/remove")
 @router.post("/filters/remove")
 async def admin_remove_word_filter_action(request: Request, body: WordFilterBody):
+    """Remove via the action. ``/filters/remove`` is a supported alias for ``/word-filters/remove``."""
     return await _remove_word_filter(request, body.word)
 
 
