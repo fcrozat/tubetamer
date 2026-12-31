@@ -87,6 +87,15 @@ Approved-video reads use `GET /api/v1/admin/profiles/{profile_id}/videos/approve
 `GET /api/v1/admin/profiles/{profile_id}/approved-videos` is a supported alias
 with the same `q`, `limit`, and `offset` parameters and response contract.
 
+Channel removal uses `channel_id` as the canonical JSON identifier, for example
+`DELETE /api/v1/admin/profiles/{profile_id}/channels` with
+`{"channel_id": "UC..."}` or `POST .../channels/remove` with the same body.
+The path form also accepts the channel ID. The legacy JSON keys `name`,
+`channel`, and `handle` remain supported aliases (no migration is required);
+when several keys are supplied, they must resolve to the same unique channel
+in the target profile. Removing an allowed channel also removes its catalog
+videos for that profile; removing a blocked channel leaves videos untouched.
+
 Word-filter administration uses `/api/v1/admin/word-filters` as the canonical
 path. The corresponding `/api/v1/admin/filters` paths are supported aliases,
 not deprecated routes. `GET` and `POST` list/add on either collection path;

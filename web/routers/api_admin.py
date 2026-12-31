@@ -32,6 +32,9 @@ Contract (all routes require the dedicated admin bearer credential):
   available from ``GET .../videos/approved``; the supported alias is
   ``GET .../approved-videos``. Both accept ``q``, ``limit`` and ``offset``.
   Channel category and removal actions are under ``.../channels/{channel}``.
+  Removal uses ``channel_id`` as the canonical JSON identifier (also accepted
+  in the path). The legacy JSON keys ``name``, ``channel`` and ``handle`` are
+  supported aliases; when combined, they must identify the same unique channel.
 
 The middleware performs the primary authentication check.  The small guard in
 this module also keeps the router safe if it is mounted without that middleware;
@@ -121,6 +124,7 @@ class ChannelCategoryBody(BaseModel):
 
 
 class ChannelRemoveBody(BaseModel):
+    channel_id: str | None = Field(default=None, max_length=200)
     name: str | None = Field(default=None, max_length=200)
     channel: str | None = Field(default=None, max_length=200)
     handle: str | None = Field(default=None, max_length=200)
@@ -249,15 +253,34 @@ def _profile_id_from_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())[:20]
 
 
-def _find_channel(store: ChildStore, name_or_handle: str) -> dict | None:
+def _find_channel_matches(store: ChildStore, name_or_handle: str,
+                          include_channel_id: bool = False,
+                          channel_id: str | None = None) -> list[dict]:
+    channels = _channels(store)
+    if channel_id is not None:
+        folded = channel_id.strip().casefold()
+        if not folded:
+            return []
+        return [
+            channel for channel in channels
+            if channel["channel_id"].casefold() == folded
+        ]
     raw = name_or_handle.strip()
-    resolved = store.resolve_channel_name(raw) or raw
-    for channel in _channels(store):
-        if channel["name"].casefold() == resolved.casefold():
-            return channel
-        if raw and channel["handle"].casefold() == raw.casefold():
-            return channel
-    return None
+    if not raw:
+        return []
+    folded = raw.casefold()
+    return [
+        channel for channel in channels
+        if (include_channel_id and channel["channel_id"].casefold() == folded)
+        or channel["name"].casefold() == folded
+        or channel["handle"].casefold() == folded
+    ]
+
+
+def _find_channel(store: ChildStore, name_or_handle: str,
+                  include_channel_id: bool = False) -> dict | None:
+    matches = _find_channel_matches(store, name_or_handle, include_channel_id)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _invalidate_all_caches(state) -> None:
@@ -1068,7 +1091,8 @@ async def admin_channel_category(request: Request, profile_id: str, channel: str
     }
 
 
-async def _remove_channel(request: Request, profile_id: str, name_or_handle: str):
+async def _remove_channel(request: Request, profile_id: str, name_or_handle: str,
+                          body: ChannelRemoveBody | None = None):
     if not _admin_authorized(request):
         return _unauthorized()
     store, error = _profile_context(request, profile_id)
@@ -1077,8 +1101,31 @@ async def _remove_channel(request: Request, profile_id: str, name_or_handle: str
     name_or_handle = name_or_handle.strip()
     if not name_or_handle:
         return _error("invalid_channel_name")
-    current = _find_channel(store, name_or_handle)
-    if current is None or not store.remove_channel(current["name"]):
+    canonical_id = (
+        body.channel_id.strip()
+        if body is not None and body.channel_id and body.channel_id.strip()
+        else None
+    )
+    matches = _find_channel_matches(
+        store, name_or_handle, include_channel_id=True, channel_id=canonical_id
+    )
+    if len(matches) > 1:
+        return _error("invalid_channel_name")
+    current = matches[0] if matches else None
+    if current is None:
+        return _error("channel_not_found", 404)
+    if body is not None:
+        for alias in (body.name, body.channel, body.handle):
+            if not alias or not alias.strip():
+                continue
+            alias_current = _find_channel(
+                store, alias.strip(), include_channel_id=True
+            )
+            if alias_current is None or alias_current != current:
+                return _error("invalid_channel_name")
+    if not store.remove_channel(
+        current["name"], channel_id=current["channel_id"] or ""
+    ):
         return _error("channel_not_found", 404)
     deleted_videos = 0
     if current["status"] == "allowed":
@@ -1098,31 +1145,36 @@ async def _remove_channel(request: Request, profile_id: str, name_or_handle: str
 
 @router.delete("/profiles/{profile_id}/channels/{channel}")
 async def admin_remove_channel(request: Request, profile_id: str, channel: str):
+    """Remove by path using a channel ID, name, or handle."""
     return await _remove_channel(request, profile_id, channel)
 
 
 async def _channel_remove_body_value(body: ChannelRemoveBody) -> str | None:
+    if body.channel_id and body.channel_id.strip():
+        return body.channel_id.strip()
     values = [value.strip() for value in (body.name, body.channel, body.handle)
               if value and value.strip()]
-    if not values or any(value.casefold() != values[0].casefold() for value in values[1:]):
+    if not values:
         return None
     return values[0]
 
 
 @router.delete("/profiles/{profile_id}/channels")
 async def admin_remove_channel_body(request: Request, profile_id: str, body: ChannelRemoveBody):
+    """Remove with canonical ``channel_id``; ``name``, ``channel`` and ``handle`` are supported aliases."""
     value = await _channel_remove_body_value(body)
     if value is None:
         return _error("invalid_channel_name")
-    return await _remove_channel(request, profile_id, value)
+    return await _remove_channel(request, profile_id, value, body=body)
 
 
 @router.post("/profiles/{profile_id}/channels/remove")
 async def admin_remove_channel_action(request: Request, profile_id: str, body: ChannelRemoveBody):
+    """Remove with canonical ``channel_id``; ``name``, ``channel`` and ``handle`` are supported aliases."""
     value = await _channel_remove_body_value(body)
     if value is None:
         return _error("invalid_channel_name")
-    return await _remove_channel(request, profile_id, value)
+    return await _remove_channel(request, profile_id, value, body=body)
 
 
 @router.post("/profiles/{profile_id}/videos/{video_id}/status")

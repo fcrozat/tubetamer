@@ -97,6 +97,17 @@ def test_contract_routes_are_registered(app):
     assert "delete" in paths["/api/v1/admin/devices/{device_id}"]
 
 
+def test_channel_remove_contract_documents_canonical_id_and_aliases(app):
+    openapi = app.openapi()
+    operation = openapi["paths"]["/api/v1/admin/profiles/{profile_id}/channels"]["delete"]
+    description = operation.get("description", "")
+    assert "channel_id" in description
+    assert "supported aliases" in description
+    assert all(alias in description for alias in ("name", "channel", "handle"))
+    properties = openapi["components"]["schemas"]["ChannelRemoveBody"]["properties"]
+    assert {"channel_id", "name", "channel", "handle"} <= set(properties)
+
+
 def test_admin_auth_and_no_cookie_fallback(client, store):
     child_token, _ = store.create_device_token("default", "TV")
     assert client.get("/api/v1/admin/snapshot").status_code == 401
@@ -1292,6 +1303,155 @@ def test_channel_category_propagation_and_removal(client, store, monkeypatch):
     assert child.get_video("chanvid234567") is None
     assert child.get_video("chanvid345678") is not None
     assert child.get_channels("allowed") == []
+
+
+@pytest.mark.parametrize("payload", (
+    {"channel_id": "UCalias"},
+    {"name": "AliasChannel"},
+    {"channel": "AliasChannel"},
+    {"handle": "@alias"},
+    {"name": "AliasChannel", "handle": "@alias"},
+))
+@pytest.mark.parametrize("remove_style", ("body", "action"))
+def test_channel_remove_body_identifiers(client, store, monkeypatch, payload, remove_style):
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
+    )
+    child = ChildStore(store, "default")
+    child.add_channel("AliasChannel", "allowed", channel_id="UCalias", handle="@alias")
+    if remove_style == "body":
+        response = client.request(
+            "DELETE", "/api/v1/admin/profiles/default/channels",
+            json=payload, headers=_auth(),
+        )
+    else:
+        response = client.post(
+            "/api/v1/admin/profiles/default/channels/remove",
+            json=payload, headers=_auth(),
+        )
+
+    assert response.status_code == 200, response.text
+    assert child.get_channels("allowed") == []
+
+
+def test_channel_remove_rejects_conflicting_canonical_and_alias(client, store, monkeypatch):
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
+    )
+    child = ChildStore(store, "default")
+    child.add_channel("One", "allowed", channel_id="UCone", handle="@one")
+    child.add_channel("Two", "allowed", channel_id="UCtwo", handle="@two")
+
+    response = client.request(
+        "POST",
+        "/api/v1/admin/profiles/default/channels/remove",
+        json={"channel_id": "UCone", "name": "Two"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "invalid_channel_name"}
+    assert child.get_channels("allowed") == ["One", "Two"]
+
+
+def test_channel_remove_rejects_ambiguous_alias_without_deletion(client, store, monkeypatch):
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
+    )
+    child = ChildStore(store, "default")
+    child.add_channel("First", "allowed", channel_id="UCfirst", handle="@shared")
+    child.add_channel("Second", "allowed", channel_id="UCsecond", handle="@shared")
+
+    response = client.request(
+        "DELETE", "/api/v1/admin/profiles/default/channels/@shared", headers=_auth()
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"error": "invalid_channel_name"}
+    assert child.get_channels("allowed") == ["First", "Second"]
+
+
+def test_channel_remove_canonical_id_cascades_only_target_profile(client, store, monkeypatch):
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
+    )
+    target = ChildStore(store, "default")
+    other = ChildStore(store, "bob")
+    target.add_channel(
+        "Target Channel", "allowed", channel_id="UCtarget", handle="@target", category="edu"
+    )
+    other.add_channel(
+        "Target Channel", "allowed", channel_id="UCtarget", handle="@target", category="fun"
+    )
+    for profile, prefix in ((target, "target"), (other, "other")):
+        profile.add_video(f"{prefix}id123456", f"{prefix} ID", "Target Channel", channel_id="UCtarget")
+        profile.add_video(f"{prefix}legacy123", f"{prefix} legacy", "Target Channel")
+        profile.add_video(f"{prefix}other123", f"{prefix} other", "Target Channel", channel_id="UCother")
+        store.update_status(f"{prefix}id123456", "approved", profile_id=profile.profile_id)
+        store.update_status(f"{prefix}legacy123", "approved", profile_id=profile.profile_id)
+        store.update_status(f"{prefix}other123", "approved", profile_id=profile.profile_id)
+
+    response = client.request(
+        "DELETE",
+        "/api/v1/admin/profiles/default/channels",
+        json={"channel_id": "UCtarget"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted_videos"] == 2
+    assert target.get_channels("allowed") == []
+    assert target.get_channel_category("Target Channel") is None
+    assert target.get_video("targetid123456") is None
+    assert target.get_video("targetlegacy123") is None
+    assert target.get_video("targetother123") is not None
+    assert other.get_channels("allowed") == ["Target Channel"]
+    assert other.get_channel_category("Target Channel") == "fun"
+    assert other.get_video("otherid123456") is not None
+    assert other.get_video("otherlegacy123") is not None
+    assert other.get_video("otherother123") is not None
+
+
+def test_channel_remove_canonical_id_ignores_name_collision(client, store, monkeypatch):
+    monkeypatch.setattr(
+        api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
+    )
+    child = ChildStore(store, "default")
+    child.add_channel("Target", "allowed", channel_id="UCtarget")
+    child.add_channel("UCtarget", "allowed", channel_id="UCother")
+
+    response = client.request(
+        "DELETE",
+        "/api/v1/admin/profiles/default/channels",
+        json={"channel_id": "UCtarget"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert child.get_channels("allowed") == ["UCtarget"]
+
+
+def test_channel_remove_invalidates_only_target_profile_caches(client, store, monkeypatch):
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+    child = ChildStore(store, "default")
+    child.add_channel("Target", "allowed", channel_id="UCtarget")
+    ChildStore(store, "bob").add_channel("Other", "allowed", channel_id="UCother")
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0},
+        "bob": {"updated_at": 456.0},
+    })
+
+    response = client.request(
+        "DELETE", "/api/v1/admin/profiles/default/channels/UCtarget", headers=_auth()
+    )
+
+    assert response.status_code == 200, response.text
+    assert state.catalog_cache_times["default"] == 0.0
+    assert state.catalog_cache_times["bob"] == 456.0
+    assert state.channel_caches["default"]["updated_at"] == 0.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
 
 
 def test_extended_routes_require_dedicated_bearer_auth(client, store):
