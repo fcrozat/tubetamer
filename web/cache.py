@@ -263,8 +263,15 @@ async def _refresh_all_channel_caches(state):
 
 def invalidate_channel_cache(state, profile_id: str = ""):
     """Mark cache as stale. If profile_id given, only that profile; otherwise all."""
-    invalidate_catalog_cache(state)
     if profile_id:
+        video_store = getattr(state, "video_store", None)
+        if video_store is not None and video_store.get_profile(profile_id) is None:
+            # Deletion has already removed the profile; do not recreate its cache
+            # or start a refresh for it. Other profiles and global caches stay valid.
+            for attr in ("catalog_caches", "catalog_cache_times", "channel_caches"):
+                getattr(state, attr, {}).pop(profile_id, None)
+            return
+        invalidate_catalog_cache(state)
         cache = get_profile_cache(state, profile_id)
         cache["updated_at"] = 0.0
         try:
@@ -273,6 +280,7 @@ def invalidate_channel_cache(state, profile_id: str = ""):
         except RuntimeError:
             pass
     else:
+        invalidate_catalog_cache(state)
         for cache in state.channel_caches.values():
             cache["updated_at"] = 0.0
         try:

@@ -422,11 +422,20 @@ class VideoStore:
             self.conn.execute("DELETE FROM channels WHERE profile_id = ?", (profile_id,))
             self.conn.execute("DELETE FROM search_log WHERE profile_id = ?", (profile_id,))
             self.conn.execute("DELETE FROM device_tokens WHERE profile_id = ?", (profile_id,))
-            # Delete prefixed settings
-            self.conn.execute(
-                "DELETE FROM settings WHERE key LIKE ?",
-                (f"{profile_id}:%",),
-            )
+            # Match literal prefixes: profile IDs may contain SQL LIKE wildcards.
+            for prefix in (f"{profile_id}:", f"limit_notified:{profile_id}:"):
+                self.conn.execute(
+                    "DELETE FROM settings WHERE substr(key, 1, ?) = ?",
+                    (len(prefix), prefix),
+                )
+            if profile_id == "default":
+                # Legacy default overrides were stored without a prefix.  Keep
+                # process-wide keys, which share the settings table.
+                self.conn.execute(
+                    """DELETE FROM settings
+                       WHERE instr(key, ':') = 0
+                         AND key NOT IN ('session_secret', 'api_secret', 'last_notified_version')"""
+                )
             self.conn.commit()
             return True
 
