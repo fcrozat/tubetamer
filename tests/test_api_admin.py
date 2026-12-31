@@ -1677,13 +1677,13 @@ def test_admin_days_filters_are_read_only(client, store):
     store.conn.execute(
         """UPDATE videos SET requested_at =
            CASE WHEN video_id = 'oldact000001'
-                THEN datetime('now', '-30 days') ELSE datetime('now') END
+                THEN datetime('now', '-29 days') ELSE datetime('now') END
            WHERE profile_id = 'default'"""
     )
     store.conn.execute(
         """UPDATE search_log SET searched_at =
            CASE WHEN query = 'old search'
-                THEN datetime('now', '-30 days') ELSE datetime('now') END
+                THEN datetime('now', '-29 days') ELSE datetime('now') END
            WHERE profile_id = 'default'"""
     )
     store.conn.commit()
