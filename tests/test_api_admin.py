@@ -203,7 +203,13 @@ def test_snapshot_shape_and_no_secret_leakage(client, store):
     store.set_setting("api_secret", "global-api-secret")
     ChildStore(store, "default").set_setting("daily_limit_minutes", "60")
     ChildStore(store, "default").set_setting("shorts_enabled", "true")
+    ChildStore(store, "default").set_setting("autoload_enabled", "true")
+    ChildStore(store, "bob").set_setting("shorts_enabled", "false")
+    ChildStore(store, "bob").set_setting("autoload_enabled", "false")
     ChildStore(store, "default").set_setting("profile_secret", "profile-secret")
+    client.app.state.youtube_config.metadata_lang = "global-file-config"
+    store.update_profile_avatar("default", icon="🦊", color="#f4a0b0")
+    store.update_profile_avatar("bob", icon="🚀", color="#8ec5e8")
     token, _ = store.create_device_token("default", "TV")
     token_hash = hashlib.sha256(token.encode()).hexdigest()
 
@@ -220,8 +226,8 @@ def test_snapshot_shape_and_no_secret_leakage(client, store):
     profiles = {profile["id"]: profile for profile in body["profiles"]}
     assert set(profiles) == {"default", "bob"}
     expected_profile_keys = {
-        "id", "display_name", "has_pin", "stats", "pending_requests", "channels", "devices", "settings",
-        "shorts_enabled", "time",
+        "id", "display_name", "has_pin", "avatar_icon", "avatar_color", "stats", "pending_requests", "channels", "devices", "settings",
+        "shorts_enabled", "autoload_enabled", "time",
     }
     for profile in profiles.values():
         assert set(profile) == expected_profile_keys
@@ -236,6 +242,13 @@ def test_snapshot_shape_and_no_secret_leakage(client, store):
     assert {row["profile_id"] for row in body["pending_requests"]} == {"default", "bob"}
     assert profiles["default"]["settings"]["daily_limit_minutes"] == "60"
     assert profiles["default"]["shorts_enabled"] is True
+    assert profiles["default"]["autoload_enabled"] is True
+    assert profiles["bob"]["shorts_enabled"] is False
+    assert profiles["bob"]["autoload_enabled"] is False
+    assert profiles["default"]["avatar_icon"] == "🦊"
+    assert profiles["default"]["avatar_color"] == "#f4a0b0"
+    assert profiles["bob"]["avatar_icon"] == "🚀"
+    assert profiles["bob"]["avatar_color"] == "#8ec5e8"
     assert profiles["default"]["time"]["allowed"] is True
     assert profiles["default"]["time"]["exceeded"] is False
     assert profiles["default"]["time"]["daily"]["limit_min"] == 60
@@ -249,7 +262,8 @@ def test_snapshot_shape_and_no_secret_leakage(client, store):
     # Check both the structured fields and the serialized response: no raw PIN,
     # bearer token, token hash, admin credential, or session secret may leak.
     for secret in (PIN, OTHER_PIN, token, token_hash, ADMIN_TOKEN,
-                   "global-session-secret", "global-api-secret", "profile-secret"):
+                   "global-session-secret", "global-api-secret", "profile-secret",
+                   "global-file-config"):
         assert secret not in response.text
 
 
@@ -483,6 +497,169 @@ def test_profile_crud_pin_is_write_only_and_revokes_devices(client, store):
     assert invalid.status_code == 400
     assert "not-a-pin-secret" not in invalid.text
     assert store.get_profile("charlie")["pin"] == ""
+
+
+def test_profile_create_supports_avatar_names_without_pin_leak(client, store):
+    created = client.post(
+        "/api/v1/admin/profiles",
+        json={
+            "display_name": "Charlie",
+            "pin": "2468",
+            "avatar_icon": "🦊",
+            "avatar_color": "#f4a0b0",
+        },
+        headers=_auth(),
+    )
+    assert created.status_code == 200, created.text
+    profile = created.json()["profile"]
+    assert profile["avatar_icon"] == "🦊"
+    assert profile["avatar_color"] == "#f4a0b0"
+    assert "pin" not in profile
+    assert "2468" not in created.text
+    assert store.get_profile("charlie")["avatar_icon"] == "🦊"
+    assert store.get_profile("charlie")["avatar_color"] == "#f4a0b0"
+
+    aliased = client.post(
+        "/api/v1/admin/profiles",
+        json={"display_name": "Dana", "icon": "🚀", "color": "#8ec5e8"},
+        headers=_auth(),
+    )
+    assert aliased.status_code == 200, aliased.text
+    assert aliased.json()["profile"]["avatar_icon"] == "🚀"
+    assert aliased.json()["profile"]["avatar_color"] == "#8ec5e8"
+    assert store.get_profile("dana")["avatar_icon"] == "🚀"
+    assert store.get_profile("dana")["avatar_color"] == "#8ec5e8"
+
+
+def test_admin_avatar_route_is_partial_profile_scoped_and_keeps_devices(client, store):
+    store.update_profile_avatar("default", icon="🐱", color="#a8d8a8")
+    store.update_profile_avatar("bob", icon="🐶", color="#90d4d4")
+    default_token, _ = store.create_device_token("default", "Default TV")
+    bob_token, _ = store.create_device_token("bob", "Bob TV")
+
+    response = client.request(
+        "PATCH",
+        "/api/v1/admin/profiles/default/avatar",
+        json={"avatar_icon": "🦊"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    profile = response.json()["profile"]
+    assert profile["avatar_icon"] == "🦊"
+    assert profile["avatar_color"] == "#a8d8a8"
+    assert "pin" not in profile
+    assert PIN not in response.text and OTHER_PIN not in response.text
+    assert store.get_profile("default")["avatar_icon"] == "🦊"
+    assert store.get_profile("default")["avatar_color"] == "#a8d8a8"
+    assert store.get_profile("bob")["avatar_icon"] == "🐶"
+    assert store.get_profile("bob")["avatar_color"] == "#90d4d4"
+    assert store.resolve_device_token(default_token) is not None
+    assert store.resolve_device_token(bob_token) is not None
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (
+        ("PATCH", "/api/v1/admin/profiles/default"),
+        ("POST", "/api/v1/admin/profiles/default/rename"),
+    ),
+)
+def test_profile_update_supports_avatar_aliases_and_clear_semantics(
+    client, store, method, path
+):
+    store.update_profile_avatar("default", icon="🐱", color="#a8d8a8")
+    token, _ = store.create_device_token("default", "TV")
+
+    response = client.request(
+        method, path, json={"icon": "🦊", "color": None}, headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["profile"]["avatar_icon"] == "🦊"
+    assert response.json()["profile"]["avatar_color"] == ""
+    assert store.get_profile("default")["avatar_icon"] == "🦊"
+    assert store.get_profile("default")["avatar_color"] == ""
+    assert store.resolve_device_token(token) is not None
+
+    store.update_profile_avatar("default", color="#f4a0b0")
+    response = client.request(
+        method, path, json={"avatar_icon": "🚀"}, headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["profile"]["avatar_icon"] == "🚀"
+    assert response.json()["profile"]["avatar_color"] == "#f4a0b0"
+
+    response = client.request(
+        method, path, json={"avatar_color": ""}, headers=_auth()
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["profile"]["avatar_icon"] == "🚀"
+    assert response.json()["profile"]["avatar_color"] == ""
+    assert store.resolve_device_token(token) is not None
+    assert PIN not in response.text
+
+
+def test_profile_create_avatar_omitted_empty_and_null(client, store):
+    cases = (
+        ("omitted", {}, ""),
+        ("empty", {"avatar_icon": "", "avatar_color": ""}, ""),
+        ("null", {"avatar_icon": None, "avatar_color": None}, ""),
+    )
+    for profile_id, avatar, expected in cases:
+        response = client.post(
+            "/api/v1/admin/profiles",
+            json={"display_name": profile_id, **avatar},
+            headers=_auth(),
+        )
+        assert response.status_code == 200, response.text
+        profile = response.json()["profile"]
+        assert profile["avatar_icon"] == expected
+        assert profile["avatar_color"] == expected
+        stored = store.get_profile(profile_id)
+        assert (stored["avatar_icon"] or "") == expected
+        assert (stored["avatar_color"] or "") == expected
+
+
+def test_admin_avatar_validation_is_atomic_and_keeps_devices(client, store):
+    store.update_profile_avatar("default", icon="🐱", color="#a8d8a8")
+    token, _ = store.create_device_token("default", "TV")
+    checks = (
+        ({"avatar_icon": "not-allowed"}, "invalid_avatar_icon"),
+        ({"avatar_color": "#ffffff"}, "invalid_avatar_color"),
+        ({"avatar_icon": 1}, "invalid_avatar_icon"),
+        ({"avatar_color": True}, "invalid_avatar_color"),
+        ({"avatar_icon": "🦊", "icon": "🚀"}, "invalid_avatar_icon"),
+    )
+    for payload, error in checks:
+        response = client.request(
+            "PATCH",
+            "/api/v1/admin/profiles/default/avatar",
+            json=payload,
+            headers=_auth(),
+        )
+        assert response.status_code == 400, response.text
+        assert response.json() == {"error": error}
+        assert store.get_profile("default")["avatar_icon"] == "🐱"
+        assert store.get_profile("default")["avatar_color"] == "#a8d8a8"
+        assert store.resolve_device_token(token) is not None
+
+    response = client.request(
+        "PATCH",
+        "/api/v1/admin/profiles/default",
+        json={"display_name": "Should Not Rename", "avatar_icon": "bad"},
+        headers=_auth(),
+    )
+    assert response.status_code == 400
+    assert store.get_profile("default")["display_name"] == "Alice"
+
+    created = client.post(
+        "/api/v1/admin/profiles",
+        json={"display_name": "Invalid", "pin": "2468", "avatar_color": "#ffffff"},
+        headers=_auth(),
+    )
+    assert created.status_code == 400
+    assert store.get_profile("invalid") is None
+    assert "2468" not in created.text
 
 
 def test_pin_routes_set_and_clear_revoke_devices_without_leaking(client, store):
