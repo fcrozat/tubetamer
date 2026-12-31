@@ -1036,6 +1036,39 @@ def test_approved_video_list_search_and_pagination(client, store):
     assert "pin" not in page.text and PIN not in page.text
 
 
+def test_approved_video_alias_search_pages_are_coherent(client, store):
+    child = ChildStore(store, "default")
+    video_ids = ["stable12345", "stable23456", "stable34567"]
+    for video_id in video_ids:
+        child.add_video(video_id, "Stable match", "Stable Channel")
+        store.update_status(video_id, "approved", profile_id="default")
+    _add_video(store, "bob", "bobstable12", status="approved")
+    store.conn.execute(
+        "UPDATE videos SET requested_at = ? WHERE profile_id = ?",
+        ("2026-01-01 00:00:00", "default"),
+    )
+    store.conn.commit()
+
+    canonical = client.get(
+        "/api/v1/admin/profiles/default/videos/approved?q=stable&limit=2&offset=1",
+        headers=_auth(),
+    )
+    alias = client.get(
+        "/api/v1/admin/profiles/default/approved-videos?q=stable&limit=2&offset=1",
+        headers=_auth(),
+    )
+    assert canonical.status_code == 200, canonical.text
+    assert alias.status_code == 200, alias.text
+    assert alias.json() == canonical.json()
+    payload = canonical.json()
+    assert payload["total"] == 3
+    assert payload["count"] == 2
+    assert payload["has_more"] is False
+    assert [row["video_id"] for row in payload["videos"]] == [
+        "stable23456", "stable12345"
+    ]
+
+
 def test_channel_category_propagation_and_removal(client, store, monkeypatch):
     monkeypatch.setattr(
         api_admin, "invalidate_channel_cache", lambda state, profile_id="": None
