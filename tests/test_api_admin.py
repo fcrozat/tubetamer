@@ -1740,3 +1740,363 @@ def test_admin_report_items_are_allowlisted(client, store, monkeypatch):
         assert not (set(response.json()["items"][0]) & set(secrets))
         for value in secrets.values():
             assert value not in response.text
+
+
+def test_starter_catalog_requires_admin_and_uses_yaml_loader(client, monkeypatch):
+    expected = [{
+        "handle": "@scishow",
+        "name": "SciShow",
+        "category": "edu",
+        "description": "Science explainers",
+    }]
+    loaded = []
+
+    def fake_loader(path):
+        loaded.append(path)
+        return expected
+
+    monkeypatch.setattr(api_admin, "load_starter_channels", fake_loader, raising=False)
+    path = "/api/v1/admin/starter-channels"
+
+    assert client.get(path).status_code == 401
+    response = client.get(path, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "channels": expected}
+    assert len(loaded) == 1
+    assert loaded[0].name == "starter-channels.yaml"
+
+
+def test_starter_catalog_reads_repository_yaml(client):
+    response = client.get("/api/v1/admin/starter-channels", headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert {
+        "handle": "@scishow",
+        "name": "SciShow",
+        "category": "edu",
+        "description": "Science explainers for all ages",
+    } in response.json()["channels"]
+
+
+def test_starter_import_writes_canonical_metadata_to_target_profile(client, store, monkeypatch):
+    starter = {
+        "handle": "@scishow",
+        "name": "Catalog name",
+        "category": "edu",
+        "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock(return_value={
+        "channel_name": "SciShow",
+        "channel_id": "UCscience",
+        "handle": "@SciShow",
+    })
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "ok": True,
+        "profile_id": "default",
+        "imported": True,
+        "already_imported": False,
+        "channel": {
+            "name": "SciShow",
+            "status": "allowed",
+            "channel_id": "UCscience",
+            "handle": "@SciShow",
+            "category": "edu",
+        },
+    }
+    assert store.get_channels_with_ids("allowed", profile_id="default") == [
+        ("SciShow", "UCscience", "@SciShow", "edu")
+    ]
+    assert store.get_channels_with_ids("allowed", profile_id="bob") == []
+    resolver.assert_awaited_once_with("@scishow")
+
+
+@pytest.mark.parametrize(
+    "resolver_outcome",
+    [
+        None,
+        RuntimeError("resolver unavailable"),
+        {},
+        {"channel_id": "UCscience", "handle": "@SciShow"},
+        {"channel_name": "SciShow", "handle": "@SciShow"},
+        {"channel_name": "SciShow", "channel_id": "UCscience"},
+        {"channel_name": "", "channel_id": "UCscience", "handle": "@SciShow"},
+        {"channel_name": "SciShow", "channel_id": "", "handle": "@SciShow"},
+        {"channel_name": "SciShow", "channel_id": "UCscience", "handle": ""},
+    ],
+    ids=(
+        "none", "exception", "empty", "missing-name", "missing-id",
+        "missing-handle", "blank-name", "blank-id", "blank-handle",
+    ),
+)
+def test_starter_import_resolution_failure_is_atomic(
+    client, store, monkeypatch, resolver_outcome
+):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    if isinstance(resolver_outcome, Exception):
+        resolver = AsyncMock(side_effect=resolver_outcome)
+    else:
+        resolver = AsyncMock(return_value=resolver_outcome)
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+
+    ChildStore(store, "default").add_channel("Existing", "allowed", channel_id="UCexisting")
+    ChildStore(store, "bob").add_channel("Other", "blocked", channel_id="UCother")
+    before = {
+        profile_id: {
+            status: store.get_channels_with_ids(status, profile_id=profile_id)
+            for status in ("allowed", "blocked")
+        }
+        for profile_id in ("default", "bob")
+    }
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.catalog_caches.update({
+        "default": {"stale": True}, "bob": {"stale": True},
+    })
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+    state.word_filter_cache = ["cached-pattern"]
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+
+    assert response.status_code == 502, response.text
+    assert response.json() == {"error": "starter_resolution_failed"}
+    after = {
+        profile_id: {
+            status: store.get_channels_with_ids(status, profile_id=profile_id)
+            for status in ("allowed", "blocked")
+        }
+        for profile_id in ("default", "bob")
+    }
+    assert after == before
+    assert state.catalog_cache_times == {"default": 123.0, "bob": 456.0}
+    assert state.catalog_caches == {
+        "default": {"stale": True}, "bob": {"stale": True},
+    }
+    assert state.channel_caches == {
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    }
+    assert state.word_filter_cache == ["cached-pattern"]
+
+
+def test_starter_import_is_idempotent_without_reinvalidating(client, store, monkeypatch):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock(return_value={
+        "channel_name": "SciShow", "channel_id": "UCscience", "handle": "@SciShow",
+    })
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+    path = "/api/v1/admin/profiles/default/starter-channels"
+
+    first = client.post(path, json={"handle": "@scishow"}, headers=_auth())
+    assert first.status_code == 200, first.text
+    assert first.json()["imported"] is True
+    assert resolver.await_count == 1
+
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+    second = client.post(path, json={"handle": "@SCISHOW"}, headers=_auth())
+
+    assert second.status_code == 200, second.text
+    assert second.json()["imported"] is False
+    assert second.json()["already_imported"] is True
+    assert second.json()["channel"]["channel_id"] == "UCscience"
+    assert resolver.await_count == 1
+    assert len(store.get_channels_with_ids("allowed", profile_id="default")) == 1
+    assert state.catalog_cache_times == {"default": 123.0, "bob": 456.0}
+    assert state.channel_caches["default"]["updated_at"] == 123.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
+
+
+def test_starter_import_is_profile_scoped_and_invalidates_only_target_caches(
+    client, store, monkeypatch
+):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock(return_value={
+        "channel_name": "SciShow", "channel_id": "UCscience", "handle": "@SciShow",
+    })
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+    ChildStore(store, "bob").add_channel(
+        "SciShow", "allowed", channel_id="UCscience", handle="@SciShow", category="fun"
+    )
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.catalog_caches.update({
+        "default": {"stale": True}, "bob": {"stale": True},
+    })
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["imported"] is True
+    assert store.get_channels_with_ids("allowed", profile_id="default") == [
+        ("SciShow", "UCscience", "@SciShow", "edu")
+    ]
+    assert store.get_channels_with_ids("allowed", profile_id="bob") == [
+        ("SciShow", "UCscience", "@SciShow", "fun")
+    ]
+    assert state.catalog_cache_times["default"] == 0.0
+    assert state.catalog_cache_times["bob"] == 456.0
+    assert state.channel_caches["default"]["updated_at"] == 0.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
+    assert state.catalog_caches["bob"] == {"stale": True}
+
+
+def test_starter_import_does_not_overwrite_same_name_different_channel(
+    client, store, monkeypatch
+):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock(return_value={
+        "channel_name": "SciShow", "channel_id": "UCscience", "handle": "@SciShow",
+    })
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+    ChildStore(store, "default").add_channel(
+        "SciShow", "allowed", channel_id="UCold", handle="@old", category="fun"
+    )
+    before = store.get_channels_with_ids("allowed", profile_id="default")
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"error": "channel_conflict"}
+    assert store.get_channels_with_ids("allowed", profile_id="default") == before
+    assert state.catalog_cache_times == {"default": 123.0, "bob": 456.0}
+    assert state.channel_caches["default"]["updated_at"] == 123.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
+
+
+def test_starter_routes_validate_auth_profile_and_payload(client, store, monkeypatch):
+    starter = {
+        "handle": "@scishow", "name": "SciShow",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock(return_value={
+        "channel_name": "SciShow", "channel_id": "UCscience", "handle": "@SciShow",
+    })
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    child_token, _ = store.create_device_token("default", "TV")
+    import_path = "/api/v1/admin/profiles/default/starter-channels"
+
+    for headers in ({}, _auth("wrong"), _auth(child_token)):
+        assert client.get("/api/v1/admin/starter-channels", headers=headers).status_code == 401
+        response = client.post(import_path, json={"handle": "@scishow"}, headers=headers)
+        assert response.status_code == 401, response.text
+        assert response.json() == {"error": "invalid_token"}
+
+    missing_profile = client.post(
+        "/api/v1/admin/profiles/missing/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+    assert missing_profile.status_code == 404
+    assert missing_profile.json() == {"error": "profile_not_found"}
+
+    unknown = client.post(import_path, json={"handle": "@unknown"}, headers=_auth())
+    assert unknown.status_code == 404
+    assert unknown.json() == {"error": "starter_not_found"}
+
+    for payload in ({}, {"handle": ""}, {"handle": 123}):
+        response = client.post(import_path, json=payload, headers=_auth())
+        assert response.status_code == 400, response.text
+        assert response.json() == {"error": "invalid_handle"}
+    malformed = client.post(
+        import_path, content="{", headers={**_auth(), "Content-Type": "application/json"}
+    )
+    assert malformed.status_code == 400
+    assert malformed.json() == {"error": "invalid_json"}
+    resolver.assert_not_awaited()
+    assert store.get_channels_with_ids("allowed", profile_id="default") == []
+
+
+def test_starter_import_does_not_treat_blocked_target_row_as_imported(client, store, monkeypatch):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock(return_value={
+        "channel_name": "SciShow", "channel_id": "UCscience", "handle": "@SciShow",
+    })
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    monkeypatch.setattr("web.cache._refresh_channel_cache_for_profile", AsyncMock())
+    ChildStore(store, "default").add_channel(
+        "SciShow", "blocked", channel_id="UCscience", handle="@scishow", category="fun"
+    )
+    ChildStore(store, "bob").add_channel(
+        "SciShow", "allowed", channel_id="UCscience", handle="@SciShow", category="edu"
+    )
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"error": "channel_blocked"}
+    assert store.get_channels_with_ids("allowed", profile_id="default") == []
+    assert store.get_channels_with_ids("blocked", profile_id="default") == [
+        ("SciShow", "UCscience", "@scishow", "fun")
+    ]
+    assert store.get_channels_with_ids("allowed", profile_id="bob") == [
+        ("SciShow", "UCscience", "@SciShow", "edu")
+    ]
+    resolver.assert_not_awaited()
+    assert state.catalog_cache_times == {"default": 123.0, "bob": 456.0}
+    assert state.channel_caches["default"]["updated_at"] == 123.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
