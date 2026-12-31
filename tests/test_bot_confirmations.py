@@ -6,6 +6,7 @@ import types
 import pytest
 
 from bot import telegram_bot as telegram_bot_module
+from data.video_store import VideoStore
 from tests.test_bot_localization import _DummyQuery, _DummyUpdate, _make_bot
 
 ADMIN = -100123456
@@ -84,6 +85,59 @@ def test_video_revoke_confirm_applies_only_once(tmp_path):
         assert store.get_video(VIDEO_ID)["status"] == "denied"
         assert changes == ["change"]
     finally:
+        store.close()
+
+
+def test_reapprove_makes_other_pending_revoke_confirmation_stale(tmp_path):
+    bot, store = _make_bot(tmp_path, locale="en")
+    try:
+        _approved_video(bot, store)
+        changes = []
+        bot.on_video_change = lambda: changes.append("change")
+        _, first_markup = _start_video_revoke(bot)
+        _, second_markup = _start_video_revoke(bot)
+        first_confirm = _button(first_markup, "Confirm").callback_data
+        second_confirm = _button(second_markup, "Confirm").callback_data
+
+        _dispatch(bot, first_confirm)
+        assert store.get_video(VIDEO_ID)["status"] == "denied"
+        store.update_status(VIDEO_ID, "approved", profile_id="default")
+        assert store.get_video(VIDEO_ID)["status"] == "approved"
+
+        update = _dispatch(bot, second_confirm)
+
+        assert store.get_video(VIDEO_ID)["status"] == "approved"
+        assert changes == ["change"]
+        assert update.callback_query.answers == ["Confirmation expired or invalid."]
+    finally:
+        store.close()
+
+
+def test_reapprove_through_another_store_invalidates_pending_revoke(tmp_path):
+    bot, store = _make_bot(tmp_path, locale="en")
+    other_store = VideoStore(str(tmp_path / "videos.db"))
+    try:
+        _approved_video(bot, store)
+        original_decision = store.get_video(VIDEO_ID)["decided_at"]
+        _, markup = _start_video_revoke(bot)
+        confirm_data = _button(markup, "Confirm").callback_data
+
+        # Model the admin and bot using separate connections, with SQLite's
+        # second-resolution decision timestamp unchanged after revoke/reapprove.
+        other_store.update_status(VIDEO_ID, "denied", profile_id="default")
+        other_store.update_status(VIDEO_ID, "approved", profile_id="default")
+        store.conn.execute(
+            "UPDATE videos SET decided_at = ? WHERE video_id = ? AND profile_id = ?",
+            (original_decision, VIDEO_ID, "default"),
+        )
+        store.conn.commit()
+
+        update = _dispatch(bot, confirm_data)
+
+        assert store.get_video(VIDEO_ID)["status"] == "approved"
+        assert update.callback_query.answers == ["Confirmation expired or invalid."]
+    finally:
+        other_store.close()
         store.close()
 
 
@@ -234,6 +288,36 @@ def test_channel_removal_confirm_applies_only_once(tmp_path, action):
         store.close()
 
 
+def test_channel_status_ab_a_invalidates_pending_removal(tmp_path):
+    bot, store = _make_bot(tmp_path, locale="en")
+    try:
+        _channel_setup(store, "unallow")
+        original_added_at = store.get_channel_rows_with_ids("allowed")[0]["added_at"]
+        cs = bot._child_store("default")
+        _text, page = bot._render_channel_page("allowed", store=cs, profile_id="default")
+        removal = next(b for b in _buttons(page) if b.text.startswith("Unallow"))
+        update = _dispatch(bot, removal.callback_data)
+        confirmation = update.callback_query.edits[-1].get("reply_markup")
+        confirm_data = _button(confirmation, "Confirm").callback_data
+
+        # The same row returns to the original visible state after two upserts.
+        # A second-resolution added_at must not make the old confirmation valid.
+        store.add_channel("Test:Channel", "blocked", channel_id="UCtest", profile_id="default")
+        store.add_channel("Test:Channel", "allowed", channel_id="UCtest", profile_id="default")
+        store.conn.execute(
+            "UPDATE channels SET added_at = ? WHERE channel_name = ? AND profile_id = ?",
+            (original_added_at, "Test:Channel", "default"),
+        )
+        store.conn.commit()
+
+        update = _dispatch(bot, confirm_data)
+
+        assert "Test:Channel" in store.get_channels("allowed")
+        assert update.callback_query.answers == ["Confirmation expired or invalid."]
+    finally:
+        store.close()
+
+
 def test_channel_confirmation_with_removed_target_does_not_delete_videos(tmp_path):
     bot, store = _make_bot(tmp_path, locale="en")
     try:
@@ -245,6 +329,135 @@ def test_channel_confirmation_with_removed_target_does_not_delete_videos(tmp_pat
         _dispatch(bot, confirm_data)
 
         assert store.get_video(VIDEO_ID) is not None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("profile_id", ["p" * 20, "p" * 50])
+@pytest.mark.parametrize("action", ["unallow", "unblock"])
+def test_channel_buttons_support_long_profile_and_channel_identifiers(tmp_path, profile_id, action):
+    bot, store = _make_bot(tmp_path, locale="en")
+    try:
+        store.create_profile(profile_id, "Long profile")
+        status = "allowed" if action == "unallow" else "blocked"
+        channel_name = "🔥:Channel:" + "x" * 120
+        store.add_channel(
+            channel_name, status, channel_id="UC" + "z" * 80,
+            handle="@" + "h" * 80, profile_id=profile_id,
+        )
+        if action == "unallow":
+            store.add_video(
+                VIDEO_ID, "Test Video", channel_name, channel_id="UC" + "z" * 80,
+                profile_id=profile_id,
+            )
+        cs = bot._child_store(profile_id)
+        _text, markup = bot._render_channel_page(status, store=cs, profile_id=profile_id)
+        label = "Unallow" if action == "unallow" else "Unblock"
+        button = next(b for b in _buttons(markup) if b.text.startswith(label))
+        assert len(button.callback_data.encode("utf-8")) <= 64
+
+        update = _dispatch(bot, button.callback_data)
+        confirmation = update.callback_query.edits[-1].get("reply_markup")
+        assert confirmation is not None
+        _dispatch(bot, _button(confirmation, "Cancel").callback_data)
+        assert channel_name in store.get_channels(status, profile_id=profile_id)
+        if action == "unallow":
+            assert store.get_video(VIDEO_ID, profile_id=profile_id) is not None
+
+        _text, markup = bot._render_channel_page(status, store=cs, profile_id=profile_id)
+        button = next(b for b in _buttons(markup) if b.text.startswith(label))
+        update = _dispatch(bot, button.callback_data)
+        confirmation = update.callback_query.edits[-1].get("reply_markup")
+        _dispatch(bot, _button(confirmation, "Confirm").callback_data)
+        assert channel_name not in store.get_channels(status, profile_id=profile_id)
+        if action == "unallow":
+            assert store.get_video(VIDEO_ID, profile_id=profile_id) is None
+    finally:
+        store.close()
+
+
+def test_all_channel_callbacks_fit_for_long_profile_ids(tmp_path):
+    bot, store = _make_bot(tmp_path, locale="en")
+    profile_id = "p" * 50
+    try:
+        store.create_profile(profile_id, "Long profile")
+        for index in range(11):
+            store.add_channel(f"Channel {index:02d}", "allowed", profile_id=profile_id)
+        cs = bot._child_store(profile_id)
+        bot._starter_channels = [
+            {"handle": f"@channel{index}", "name": f"Channel {index:02d}", "category": None}
+            for index in range(11)
+        ]
+
+        markups = [
+            bot._render_channel_menu(store=cs, profile_id=profile_id)[1],
+            bot._render_channel_page("allowed", store=cs, profile_id=profile_id)[1],
+            bot._render_starter_message(store=cs, profile_id=profile_id)[1],
+        ]
+        for markup in markups:
+            assert markup is not None
+            for button in _buttons(markup):
+                assert len(button.callback_data.encode("utf-8")) <= 64, button.callback_data
+
+        # The next-page reference must still resolve to the original profile.
+        page = markups[1]
+        next_button = next(b for b in _buttons(page) if b.text == "Next ▶")
+        update = _dispatch(bot, next_button.callback_data)
+        assert update.callback_query.edits
+        assert "Channel 10" in update.callback_query.edits[-1]["text"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("profile_id", ["kid:with:colon", "~p123"])
+def test_unsafe_profile_ids_use_resolvable_callback_references(tmp_path, profile_id):
+    bot, store = _make_bot(tmp_path, locale="en")
+    try:
+        store.create_profile(profile_id, "Unsafe ID")
+        store.add_channel("Channel", "allowed", profile_id=profile_id)
+        reference = bot._profile_callback_value(profile_id)
+
+        assert reference.startswith("~p")
+        assert reference != profile_id
+        assert bot._resolve_callback_profile_refs(["child_sel", reference]) == [
+            "child_sel", profile_id,
+        ]
+
+        cs = bot._child_store(profile_id)
+        _text, markup = bot._render_channel_menu(store=cs, profile_id=profile_id)
+        button = next(b for b in _buttons(markup) if (b.callback_data or "").startswith("chan_filter:"))
+        update = _dispatch(bot, button.callback_data)
+        assert update.callback_query.edits
+    finally:
+        store.close()
+
+
+def test_video_action_callbacks_fit_and_resolve_long_profile_ids(tmp_path):
+    bot, store = _make_bot(tmp_path, locale="en")
+    profile_id = "p" * 50
+    sent = []
+
+    class CaptureBot:
+        async def send_message(self, **kwargs):
+            sent.append(kwargs)
+
+    try:
+        store.create_profile(profile_id, "Long profile")
+        store.add_video(VIDEO_ID, "Test Video", "Test Channel", profile_id=profile_id)
+        bot._app = types.SimpleNamespace(bot=CaptureBot())
+
+        asyncio.run(bot.notify_new_request(
+            store.get_video(VIDEO_ID, profile_id=profile_id), profile_id=profile_id,
+        ))
+
+        assert sent
+        markup = sent[0]["reply_markup"]
+        for button in _buttons(markup):
+            if button.callback_data:
+                assert len(button.callback_data.encode("utf-8")) <= 64, button.callback_data
+        approve = next(b for b in _buttons(markup) if (b.callback_data or "").startswith("approve_edu:"))
+        _dispatch(bot, approve.callback_data)
+        assert store.get_video(VIDEO_ID, profile_id=profile_id)["status"] == "approved"
     finally:
         store.close()
 

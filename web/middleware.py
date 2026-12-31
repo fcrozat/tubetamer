@@ -124,14 +124,18 @@ class PinAuthMiddleware(BaseHTTPMiddleware):
             # The admin credential is never a child device credential.  Public
             # routes returned above keep their original behavior.
             if admin_token_matches(token, expected_admin_token):
-                return JSONResponse({"error": "invalid_token"}, status_code=401)
+                return JSONResponse(
+                    {"error": "invalid_token"}, status_code=401, headers=security_headers()
+                )
             return await self._dispatch_bearer(request, call_next, vs, token)
         # Profile-based auth: check if child_id is in session
         if request.session.get("child_id"):
             if vs and not self._session_current(request, vs):
                 request.session.clear()
                 if request.url.path.startswith("/api/"):
-                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                    return JSONResponse(
+                        {"error": "unauthorized"}, status_code=401, headers=security_headers()
+                    )
                 return RedirectResponse(url="/login", status_code=303)
             return await call_next(request)
 
@@ -155,7 +159,9 @@ class PinAuthMiddleware(BaseHTTPMiddleware):
 
         # Return JSON 401 for API endpoints instead of redirect
         if request.url.path.startswith("/api/"):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return JSONResponse(
+                {"error": "unauthorized"}, status_code=401, headers=security_headers()
+            )
         return RedirectResponse(url="/login", status_code=303)
 
     @staticmethod
@@ -172,7 +178,9 @@ class PinAuthMiddleware(BaseHTTPMiddleware):
     async def _dispatch_bearer(request: Request, call_next, vs, token: str) -> Response:
         profile = vs.resolve_device_token(token) if vs else None
         if not profile:
-            return JSONResponse({"error": "invalid_token"}, status_code=401)
+            return JSONResponse(
+                {"error": "invalid_token"}, status_code=401, headers=security_headers()
+            )
 
         # Routes read the profile from request.session. Give this request a
         # throwaway session holding the token's profile (same class as the real

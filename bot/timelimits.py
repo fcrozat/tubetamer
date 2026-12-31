@@ -555,7 +555,7 @@ class TimeLimitMixin:
                 keyboard = InlineKeyboardMarkup([[
                     InlineKeyboardButton(
                         self.tr("Switch to {minutes} min flat", minutes=minutes),
-                        callback_data=f"switch_confirm:{pid}:simple:{minutes}",
+                        callback_data=f"switch_confirm:{self._profile_callback_value(pid)}:simple:{minutes}",
                     ),
                     InlineKeyboardButton(
                         self.tr("Keep categories"),
@@ -662,7 +662,7 @@ class TimeLimitMixin:
                 keyboard = InlineKeyboardMarkup([[
                     InlineKeyboardButton(
                         self.tr("Set up categories"),
-                        callback_data=f"switch_confirm:{pid}:category:{category}:{minutes}",
+                        callback_data=f"switch_confirm:{self._profile_callback_value(pid)}:category:{category}:{minutes}",
                     ),
                     InlineKeyboardButton(
                         self.tr("Keep simple limit"),

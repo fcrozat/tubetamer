@@ -184,6 +184,53 @@ def test_admin_token_is_not_a_child_credential(client, store):
     assert client.get("/api/v1/me", headers=_auth()).status_code == 401
 
 
+def test_admin_token_child_route_401_has_security_headers_without_fallback(
+    client, store, monkeypatch
+):
+    child_token, _ = store.create_device_token("default", "TV")
+    original_resolve = store.resolve_device_token
+    resolved = []
+
+    def tracking_resolve(token):
+        resolved.append(token)
+        return original_resolve(token)
+
+    monkeypatch.setattr(store, "resolve_device_token", tracking_resolve)
+    authorized = client.get("/api/v1/time", headers=_auth(child_token))
+    assert authorized.status_code == 200, authorized.text
+    _cookie_login(client)
+    resolved.clear()
+
+    response = client.get("/api/v1/time", headers=_auth())
+
+    assert response.status_code == 401, response.text
+    for name in (
+        "x-content-type-options",
+        "x-frame-options",
+        "referrer-policy",
+        "content-security-policy",
+    ):
+        assert response.headers.get(name) == authorized.headers[name], name
+    assert resolved == []
+
+
+@pytest.mark.parametrize("headers", [{}, _auth("wrong")], ids=["missing", "invalid-device"])
+def test_child_route_auth_401_retains_security_headers(client, headers):
+    authorized = client.get("/api/v1/admin/snapshot", headers=_auth())
+    assert authorized.status_code == 200
+
+    response = client.get("/api/v1/time", headers=headers)
+
+    assert response.status_code == 401, response.text
+    for name in (
+        "x-content-type-options",
+        "x-frame-options",
+        "referrer-policy",
+        "content-security-policy",
+    ):
+        assert response.headers.get(name) == authorized.headers[name], name
+
+
 def test_admin_token_is_not_logged(client, caplog):
     caplog.set_level(logging.DEBUG)
     response = client.get("/api/v1/admin/snapshot", headers=_auth())
@@ -1112,6 +1159,34 @@ def test_time_null_limit_clears_override_and_restores_default(client, store):
     assert status.json()["time"]["daily"]["limit_min"] == 120
 
 
+@pytest.mark.parametrize("day", [None, "mon"], ids=["global", "day"])
+def test_time_null_limit_with_positive_category_preserves_clear(client, store, day):
+    child = ChildStore(store, "default")
+    prefix = f"{day}_" if day else ""
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting(f"{prefix}daily_limit_minutes", "30")
+    path = "/api/v1/admin/profiles/default/time"
+    if day:
+        path += f"/{day}"
+
+    response = client.request(
+        "PUT", path,
+        json={"daily_limit_minutes": None, "edu_limit_minutes": 20},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert child.get_setting(f"{prefix}daily_limit_minutes", "") == ""
+    assert child.get_setting(f"{prefix}edu_limit_minutes") == "20"
+    if day:
+        status = client.get(path, headers=_auth())
+        assert status.status_code == 200, status.text
+        assert "daily_limit_minutes" not in status.json()["overrides"]
+        assert status.json()["effective"]["daily_limit_minutes"] == "60"
+    else:
+        assert "daily_limit_minutes" not in response.json()["settings"]
+
+
 def test_day_null_clears_limit_and_schedule_and_reads_fallback(client, store):
     child = ChildStore(store, "default")
     child.set_setting("daily_limit_minutes", "60")
@@ -1956,6 +2031,19 @@ def test_starter_catalog_reads_repository_yaml(client):
     } in response.json()["channels"]
 
 
+def test_starter_catalog_invalid_channels_returns_empty_list(
+    client, monkeypatch, tmp_path
+):
+    catalog = tmp_path / "starter.yaml"
+    catalog.write_text("channels: null\n")
+    monkeypatch.setattr(api_admin, "_STARTER_CHANNELS_PATH", catalog)
+
+    response = client.get("/api/v1/admin/starter-channels", headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "channels": []}
+
+
 def test_starter_import_writes_canonical_metadata_to_target_profile(client, store, monkeypatch):
     starter = {
         "handle": "@scishow",
@@ -2011,10 +2099,11 @@ def test_starter_import_writes_canonical_metadata_to_target_profile(client, stor
         {"channel_name": "", "channel_id": "UCscience", "handle": "@SciShow"},
         {"channel_name": "SciShow", "channel_id": "", "handle": "@SciShow"},
         {"channel_name": "SciShow", "channel_id": "UCscience", "handle": ""},
+        {"channel_name": "Wrong", "channel_id": "UCwrong", "handle": "@wrong"},
     ],
     ids=(
         "none", "exception", "empty", "missing-name", "missing-id",
-        "missing-handle", "blank-name", "blank-id", "blank-handle",
+        "missing-handle", "blank-name", "blank-id", "blank-handle", "wrong-handle",
     ),
 )
 def test_starter_import_resolution_failure_is_atomic(
@@ -2112,6 +2201,49 @@ def test_starter_import_is_idempotent_without_reinvalidating(client, store, monk
     assert state.channel_caches["bob"]["updated_at"] == 456.0
 
 
+def test_starter_import_idempotency_does_not_hide_blocked_channel_id(
+    client, store, monkeypatch
+):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    resolver = AsyncMock()
+    monkeypatch.setattr("youtube.extractor.resolve_channel_handle", resolver)
+    ChildStore(store, "default").add_channel(
+        "SciShow", "allowed", channel_id="UCscience", handle="@SciShow", category="edu"
+    )
+    ChildStore(store, "default").add_channel(
+        "Other", "blocked", channel_id="UCscience", handle="@other"
+    )
+    before = {
+        status: store.get_channels_with_ids(status, profile_id="default")
+        for status in ("allowed", "blocked")
+    }
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"error": "channel_blocked"}
+    resolver.assert_not_awaited()
+    assert before == {
+        status: store.get_channels_with_ids(status, profile_id="default")
+        for status in ("allowed", "blocked")
+    }
+    assert state.catalog_cache_times == {"default": 123.0, "bob": 456.0}
+    assert state.channel_caches["default"]["updated_at"] == 123.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
+
+
 def test_starter_import_is_profile_scoped_and_invalidates_only_target_caches(
     client, store, monkeypatch
 ):
@@ -2129,6 +2261,7 @@ def test_starter_import_is_profile_scoped_and_invalidates_only_target_caches(
         "SciShow", "allowed", channel_id="UCscience", handle="@SciShow", category="fun"
     )
     state = client.app.state
+    state.word_filter_cache = ["cached-pattern"]
     state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
     state.catalog_caches.update({
         "default": {"stale": True}, "bob": {"stale": True},
@@ -2155,6 +2288,40 @@ def test_starter_import_is_profile_scoped_and_invalidates_only_target_caches(
     assert state.channel_caches["default"]["updated_at"] == 0.0
     assert state.channel_caches["bob"]["updated_at"] == 456.0
     assert state.catalog_caches["bob"] == {"stale": True}
+    assert state.word_filter_cache == ["cached-pattern"]
+
+
+def test_starter_import_failed_write_does_not_invalidate_or_report_success(
+    client, store, monkeypatch
+):
+    starter = {
+        "handle": "@scishow", "name": "Catalog name",
+        "category": "edu", "description": "Science explainers",
+    }
+    monkeypatch.setattr(api_admin, "load_starter_channels", lambda _path: [starter])
+    monkeypatch.setattr(
+        "youtube.extractor.resolve_channel_handle",
+        AsyncMock(return_value={
+            "channel_name": "SciShow", "channel_id": "UCscience", "handle": "@SciShow",
+        }),
+    )
+    monkeypatch.setattr(store, "add_channel", lambda *args, **kwargs: False)
+    state = client.app.state
+    state.catalog_cache_times.update({"default": 123.0, "bob": 456.0})
+    state.channel_caches.update({
+        "default": {"updated_at": 123.0}, "bob": {"updated_at": 456.0},
+    })
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/starter-channels",
+        json={"handle": "@scishow"}, headers=_auth(),
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json() == {"error": "store_unavailable"}
+    assert state.catalog_cache_times == {"default": 123.0, "bob": 456.0}
+    assert state.channel_caches["default"]["updated_at"] == 123.0
+    assert state.channel_caches["bob"]["updated_at"] == 456.0
 
 
 def test_starter_import_does_not_overwrite_same_name_different_channel(

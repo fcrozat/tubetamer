@@ -67,6 +67,7 @@ class ChannelMixin:
         """Build starter channels message with per-channel Import buttons and pagination."""
         s = store or self.video_store
         existing = s.get_channel_handles_set()
+        callback_profile = self._profile_callback_value(profile_id)
         total = len(self._starter_channels)
         ps = self._STARTER_PAGE_SIZE
         start = page * ps
@@ -97,10 +98,10 @@ class ChannelMixin:
             else:
                 lines.append("")
                 buttons.append([InlineKeyboardButton(
-                    self.tr("Import: {name}", name=name), callback_data=f"starter_import:{profile_id}:{idx}",
+                    self.tr("Import: {name}", name=name), callback_data=f"starter_import:{callback_profile}:{idx}",
                 )])
 
-        nav = _nav_row(page, total, ps, f"starter_page:{profile_id}",
+        nav = _nav_row(page, total, ps, f"starter_page:{callback_profile}",
                        back_label=self.tr("Back"), next_label=self.tr("Next"))
         if nav:
             buttons.append(nav)
@@ -230,8 +231,15 @@ class ChannelMixin:
             await update.effective_message.reply_text(self.tr("Channel not in list: {channel}. Use /channel to see all channels.", channel=channel))
             return
         name, ch_id = target[0], target[1] or ""
+        row = self._channel_removal_row(s, verb, target)
+        if row is None:
+            await update.effective_message.reply_text(
+                self.tr("Channel not in list: {channel}. Use /channel to see all channels.", channel=channel)
+            )
+            return
         token = self._new_confirmation(
-            update.effective_chat.id, "channel_remove", (verb, pid, name, ch_id, True),
+            update.effective_chat.id, "channel_remove",
+            (verb, pid, name, ch_id, True, row["id"], self._channel_confirmation_state(row)),
         )
         prompt = self._channel_removal_prompt(verb, name)
         await update.effective_message.reply_text(
@@ -290,6 +298,7 @@ class ChannelMixin:
         s = store or self.video_store
         allowed = s.get_channels_with_ids("allowed")
         blocked = s.get_channels_with_ids("blocked")
+        callback_profile = self._profile_callback_value(profile_id)
         if not allowed and not blocked:
             return self.tr("No channels configured."), None
         total = len(allowed) + len(blocked)
@@ -315,22 +324,23 @@ class ChannelMixin:
         row = []
         if allowed:
             row.append(InlineKeyboardButton(
-                self.tr("Allowed ({count})", count=len(allowed)), callback_data=f"chan_filter:{profile_id}:allowed",
+                self.tr("Allowed ({count})", count=len(allowed)), callback_data=f"chan_filter:{callback_profile}:allowed",
             ))
         if blocked:
             row.append(InlineKeyboardButton(
-                self.tr("Blocked ({count})", count=len(blocked)), callback_data=f"chan_filter:{profile_id}:blocked",
+                self.tr("Blocked ({count})", count=len(blocked)), callback_data=f"chan_filter:{callback_profile}:blocked",
             ))
         return text, InlineKeyboardMarkup([row]) if row else None
 
     def _render_channel_page(self, status: str, page: int = 0, store=None, profile_id: str = "default") -> tuple[str, InlineKeyboardMarkup | None]:
         """Build text + inline buttons for a page of the channel list filtered by status."""
         s = store or self.video_store
-        entries = s.get_channels_with_ids(status)
+        entries = s.get_channel_rows_with_ids(status)
         if not entries:
             return self.tr("No {status} channels.", status=self.tr(status)), None
 
         total = len(entries)
+        callback_profile = self._profile_callback_value(profile_id)
         page_size = self._CHANNEL_PAGE_SIZE
         start = page * page_size
         end = min(start + page_size, total)
@@ -339,7 +349,11 @@ class ChannelMixin:
         label = self.tr("Allowed") if status == "allowed" else self.tr("Blocked")
         lines = [f"**{label} {self.tr('Channels')}** ({total})\n"]
         buttons = []
-        for ch, cid, handle, cat in page_entries:
+        for row in page_entries:
+            ch = row["channel_name"]
+            cid = row["channel_id"]
+            handle = row["handle"]
+            cat = row["category"]
             cat_tag = f" [{self.cat_label(cat, short=True)}]" if cat else ""
             if cid:
                 url = f"https://www.youtube.com/channel/{cid}"
@@ -351,20 +365,17 @@ class ChannelMixin:
             lines.append(f"  [{ch}]({url}){handle_tag}{cat_tag}")
             btn_label = self.tr("Unallow: {name}", name=ch) if status == "allowed" else self.tr("Unblock: {name}", name=ch)
             btn_action = "unallow" if status == "allowed" else "unblock"
-            # Telegram enforces 64-byte limit on callback_data; truncate channel name
-            prefix = f"{btn_action}:{profile_id}:"
-            max_ch_bytes = 64 - len(prefix.encode("utf-8"))
-            ch_cb = ch.encode("utf-8")[:max_ch_bytes].decode("utf-8", errors="ignore")
+            # The database row ID is stable and short even when names or profile IDs are not.
             buttons.append([InlineKeyboardButton(
-                btn_label, callback_data=f"{prefix}{ch_cb}"
+                btn_label, callback_data=f"channel_remove:{btn_action}:{row['id']}"
             )])
 
-        nav = _nav_row(page, total, page_size, f"chan_page:{profile_id}:{status}",
+        nav = _nav_row(page, total, page_size, f"chan_page:{callback_profile}:{status}",
                        back_label=self.tr("Back"), next_label=self.tr("Next"))
         if nav:
             buttons.append(nav)
         # Back to menu
-        buttons.append([InlineKeyboardButton(f"\U0001f4cb {self.tr('Channels')}", callback_data=f"chan_menu:{profile_id}")])
+        buttons.append([InlineKeyboardButton(f"\U0001f4cb {self.tr('Channels')}", callback_data=f"chan_menu:{callback_profile}")])
 
         text = _md("\n".join(lines))
         markup = InlineKeyboardMarkup(buttons) if buttons else None
@@ -434,6 +445,19 @@ class ChannelMixin:
                 return row
         return None
 
+    def _channel_removal_row(self, cs, action: str, target):
+        """Return the full row for a resolved legacy name/handle target."""
+        if target is None:
+            return None
+        name, ch_id = target[0], target[1] or ""
+        for row in cs.get_channel_rows_with_ids(
+            "allowed" if action == "unallow" else "blocked"
+        ):
+            if (row["channel_name"].lower() == name.lower()
+                    and (row["channel_id"] or "") == ch_id):
+                return row
+        return None
+
     def _channel_removal_prompt(self, action: str, name: str) -> str:
         if action == "unallow":
             return self.tr(
@@ -441,6 +465,32 @@ class ChannelMixin:
                 channel=_esc(name),
             )
         return self.tr("Unblock **{channel}**?", channel=_esc(name))
+
+    @staticmethod
+    def _channel_confirmation_state(row: dict) -> tuple:
+        return (
+            row.get("id"), row.get("profile_id"), row.get("status"), row.get("channel_name"),
+            row.get("channel_id"), row.get("handle"), row.get("category"), row.get("added_at"),
+            row.get("status_version"),
+        )
+
+    async def _cb_channel_remove_by_id(self, query, action: str, row_id: int) -> None:
+        """Ask for confirmation using an unambiguous, length-safe channel row ID."""
+        row = self.video_store.get_channel_row_by_id(row_id)
+        expected_status = "allowed" if action == "unallow" else "blocked"
+        if row is None or row["status"] != expected_status:
+            await query.answer(self.tr("Confirmation expired or invalid."))
+            return
+        name = row["channel_name"]
+        token = self._new_confirmation(
+            query.message.chat_id, "channel_remove",
+            (action, row["profile_id"], name, row["channel_id"] or "", False,
+             row_id, self._channel_confirmation_state(row)),
+        )
+        await _edit_msg(
+            query, _md(self._channel_removal_prompt(action, name)),
+            self._confirmation_keyboard(token), disable_preview=True,
+        )
 
     async def _cb_channel_remove(self, query, action: str, profile_id: str, ch_name: str) -> None:
         """Ask for confirmation before unallow/unblock inline actions."""
@@ -450,8 +500,13 @@ class ChannelMixin:
             _answer_bg(query, self.tr("Not found: {name}", name=ch_name))
             return
         name, ch_id = target[0], target[1] or ""
+        row = self._channel_removal_row(cs, action, target)
+        if row is None:
+            _answer_bg(query, self.tr("Not found: {name}", name=ch_name))
+            return
         token = self._new_confirmation(
-            query.message.chat_id, "channel_remove", (action, profile_id, name, ch_id),
+            query.message.chat_id, "channel_remove",
+            (action, profile_id, name, ch_id, False, row["id"], self._channel_confirmation_state(row)),
         )
         prompt = self._channel_removal_prompt(action, name)
         await _edit_msg(
@@ -460,17 +515,28 @@ class ChannelMixin:
 
     async def _apply_channel_remove(
         self, query, action: str, profile_id: str, ch_name: str, ch_id: str,
-        command: bool = False,
+        command: bool = False, row_id: int | None = None, expected_state: tuple | None = None,
     ) -> None:
         """Apply a confirmed removal only if the original target is unchanged."""
         cs = self._child_store(profile_id)
-        target = self._channel_removal_target(cs, action, ch_name)
-        if (target is None or target[0].lower() != ch_name.lower()
-                or (target[1] or "") != ch_id):
-            _answer_bg(query, self.tr("Not found: {name}", name=ch_name))
-            return
-        name, ch_id = target[0], target[1] or ""
-        if cs.remove_channel(name, channel_id=ch_id):
+        if row_id is not None:
+            current = self.video_store.get_channel_row_by_id(row_id)
+            if (current is None or current["profile_id"] != profile_id
+                    or self._channel_confirmation_state(current) != expected_state):
+                await query.answer(self.tr("Confirmation expired or invalid."))
+                return
+            name = current["channel_name"]
+            ch_id = current["channel_id"] or ""
+            removed = cs.remove_channel_row(row_id)
+        else:
+            target = self._channel_removal_target(cs, action, ch_name)
+            if (target is None or target[0].lower() != ch_name.lower()
+                    or (target[1] or "") != ch_id):
+                _answer_bg(query, self.tr("Not found: {name}", name=ch_name))
+                return
+            name, ch_id = target[0], target[1] or ""
+            removed = cs.remove_channel(name, channel_id=ch_id)
+        if removed:
             deleted = 0
             if action == "unallow":
                 deleted = cs.delete_channel_videos(name, channel_id=ch_id)

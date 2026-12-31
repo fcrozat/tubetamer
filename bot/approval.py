@@ -73,9 +73,9 @@ class ApprovalMixin:
         if cross_child_note:
             plain_text = f"{plain_text}\n{self.tr('Already approved for {name}', name=other_name)}"
 
-        # Use profile_id in callback data — short enough to fit 64-byte limit
-        # Format: action:profile_id:video_id (profile_id max ~20 chars)
-        pid = profile_id
+        # Format: action:profile-reference:video_id. Long profile IDs use a
+        # compact reference so every callback stays within Telegram's limit.
+        pid = self._profile_callback_value(profile_id)
         buttons = [
             [InlineKeyboardButton(f"▶️ {self.tr('Watch on YouTube')}", url=yt_link)],
         ]
@@ -204,7 +204,7 @@ class ApprovalMixin:
             f"[{self.tr('Watch on YouTube')}]({yt_link})"
         )
         reply_markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton(f"↩️ {self.tr('Revoke')}", callback_data=f"revoke:{profile_id}:{video_id}"),
+            InlineKeyboardButton(f"↩️ {self.tr('Revoke')}", callback_data=f"revoke:{self._profile_callback_value(profile_id)}:{video_id}"),
         ]])
         await self._edit_card(query, result_text, reply_markup)
 
@@ -247,13 +247,27 @@ class ApprovalMixin:
         else:
             await query.answer(self.tr("Failed to delete profile."))
 
+    def _video_confirmation_state(self, video: dict, profile_id: str) -> tuple:
+        """Capture the exact video state a destructive confirmation depends on."""
+        return (
+            video.get("id"), video.get("status"), video.get("decided_at"),
+            self.video_store.get_video_revision(video["video_id"], profile_id),
+        )
+
+    def _video_revoke_confirmation_args(self, profile_id: str, video: dict, command: bool = False) -> tuple:
+        return (
+            "revoke", profile_id, video["video_id"], command,
+            self._video_confirmation_state(video, profile_id),
+        )
+
     async def _cb_video_action(self, query, action: str, profile_id: str, video_id: str) -> None:
         """Ask before revoking; other video actions retain their existing behavior."""
         if action == "revoke" and re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
             video = self._child_store(profile_id).get_video(video_id)
             if video and video["status"] == "approved":
                 token = self._new_confirmation(
-                    query.message.chat_id, "video_revoke", ("revoke", profile_id, video_id),
+                    query.message.chat_id, "video_revoke",
+                    self._video_revoke_confirmation_args(profile_id, video),
                 )
                 prompt = self.tr("Revoke approval for **{title}**?", title=_esc(video["title"]))
                 await self._edit_card(query, _md(prompt), self._confirmation_keyboard(token))
@@ -262,6 +276,7 @@ class ApprovalMixin:
 
     async def _apply_video_action(
         self, query, action: str, profile_id: str, video_id: str, command: bool = False,
+        expected_state: tuple | None = None,
     ) -> None:
         """Handle approve/deny/revoke/allowchan/blockchan/setcat actions on a video."""
         if not re.fullmatch(r'[a-zA-Z0-9_-]{11}', video_id):
@@ -269,6 +284,11 @@ class ApprovalMixin:
             return
         cs = self._child_store(profile_id)
         video = cs.get_video(video_id)
+        if expected_state is not None and (
+            video is None or self._video_confirmation_state(video, profile_id) != expected_state
+        ):
+            await query.answer(self.tr("Confirmation expired or invalid."))
+            return
         if not video:
             await query.answer(self.tr("Video not found."))
             return
@@ -284,8 +304,8 @@ class ApprovalMixin:
             toggle_cat = "edu" if cat == "fun" else "fun"
             toggle_label = f"📚 \u2192 {self.cat_label('edu', short=True)}" if toggle_cat == "edu" else f"🎮 \u2192 {self.cat_label('fun', short=True)}"
             reply_markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton(f"↩️ {self.tr('Revoke')}", callback_data=f"revoke:{profile_id}:{video_id}"),
-                InlineKeyboardButton(toggle_label, callback_data=f"setcat_{toggle_cat}:{profile_id}:{video_id}"),
+                InlineKeyboardButton(f"↩️ {self.tr('Revoke')}", callback_data=f"revoke:{self._profile_callback_value(profile_id)}:{video_id}"),
+                InlineKeyboardButton(toggle_label, callback_data=f"setcat_{toggle_cat}:{self._profile_callback_value(profile_id)}:{video_id}"),
             ]])
             try:
                 await query.edit_message_reply_markup(reply_markup=reply_markup)
@@ -411,8 +431,8 @@ class ApprovalMixin:
             toggle_cat = "edu" if cur_cat == "fun" else "fun"
             toggle_label = f"📚 \u2192 {self.cat_label('edu', short=True)}" if toggle_cat == "edu" else f"🎮 \u2192 {self.cat_label('fun', short=True)}"
             reply_markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton(f"↩️ {self.tr('Revoke')}", callback_data=f"revoke:{profile_id}:{video_id}"),
-                InlineKeyboardButton(toggle_label, callback_data=f"setcat_{toggle_cat}:{profile_id}:{video_id}"),
+                InlineKeyboardButton(f"↩️ {self.tr('Revoke')}", callback_data=f"revoke:{self._profile_callback_value(profile_id)}:{video_id}"),
+                InlineKeyboardButton(toggle_label, callback_data=f"setcat_{toggle_cat}:{self._profile_callback_value(profile_id)}:{video_id}"),
             ]])
         else:
             reply_markup = None

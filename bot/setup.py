@@ -250,13 +250,13 @@ class SetupMixin:
         buttons = []
         if len(profiles) == 1:
             buttons.append([InlineKeyboardButton(
-                self.tr("Browse Starters"), callback_data=f"onboard_chan_sel:{profiles[0]['id']}",
+                self.tr("Browse Starters"), callback_data=f"onboard_chan_sel:{self._profile_callback_value(profiles[0]['id'])}",
             )])
         else:
             row = []
             for p in profiles:
                 row.append(InlineKeyboardButton(
-                    p["display_name"], callback_data=f"onboard_chan_sel:{p['id']}",
+                    p["display_name"], callback_data=f"onboard_chan_sel:{self._profile_callback_value(p['id'])}",
                 ))
                 if len(row) == 3:
                     buttons.append(row)
@@ -319,13 +319,13 @@ class SetupMixin:
         buttons = []
         if len(profiles) == 1:
             buttons.append([InlineKeyboardButton(
-                self.tr("Set Limits"), callback_data=f"onboard_time_sel:{profiles[0]['id']}",
+                self.tr("Set Limits"), callback_data=f"onboard_time_sel:{self._profile_callback_value(profiles[0]['id'])}",
             )])
         else:
             row = []
             for p in profiles:
                 row.append(InlineKeyboardButton(
-                    p["display_name"], callback_data=f"onboard_time_sel:{p['id']}",
+                    p["display_name"], callback_data=f"onboard_time_sel:{self._profile_callback_value(p['id'])}",
                 ))
                 if len(row) == 3:
                     buttons.append(row)
@@ -406,7 +406,7 @@ class SetupMixin:
         buttons = []
         if len(profiles) == 1:
             # Direct enable/disable for single child
-            pid = profiles[0]["id"]
+            pid = self._profile_callback_value(profiles[0]["id"])
             buttons.append([
                 InlineKeyboardButton(self.tr("Enable"), callback_data=f"onboard_shorts_tog:{pid}:on"),
                 InlineKeyboardButton(self.tr("Disable"), callback_data=f"onboard_shorts_tog:{pid}:off"),
@@ -414,15 +414,15 @@ class SetupMixin:
         elif selected_profile_id:
             # Show toggle for selected profile
             buttons.append([
-                InlineKeyboardButton(self.tr("Enable"), callback_data=f"onboard_shorts_tog:{selected_profile_id}:on"),
-                InlineKeyboardButton(self.tr("Disable"), callback_data=f"onboard_shorts_tog:{selected_profile_id}:off"),
+                InlineKeyboardButton(self.tr("Enable"), callback_data=f"onboard_shorts_tog:{self._profile_callback_value(selected_profile_id)}:on"),
+                InlineKeyboardButton(self.tr("Disable"), callback_data=f"onboard_shorts_tog:{self._profile_callback_value(selected_profile_id)}:off"),
             ])
         else:
             # Profile selector
             row = []
             for p in profiles:
                 row.append(InlineKeyboardButton(
-                    p["display_name"], callback_data=f"onboard_shorts_sel:{p['id']}",
+                    p["display_name"], callback_data=f"onboard_shorts_sel:{self._profile_callback_value(p['id'])}",
                 ))
                 if len(row) == 3:
                     buttons.append(row)
