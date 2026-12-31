@@ -720,6 +720,125 @@ def test_time_writes_distinguish_global_off_from_day_off(client, store):
     assert child.get_setting("tue_schedule_start") == ""
 
 
+def test_time_null_limit_clears_override_and_restores_default(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "30")
+    client.app.state.wl_config.daily_limit_minutes = 120
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": None}, headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_limit_minutes", "") == ""
+    assert "daily_limit_minutes" not in response.json()["settings"]
+    status = client.get("/api/v1/admin/profiles/default/time", headers=_auth())
+    assert status.status_code == 200, status.text
+    assert status.json()["time"]["daily"]["limit_min"] == 120
+
+
+def test_day_null_clears_limit_and_schedule_and_reads_fallback(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("schedule_start", "08:00")
+    child.set_setting("schedule_end", "20:00")
+    child.set_setting("mon_daily_limit_minutes", "30")
+    child.set_setting("mon_schedule_start", "07:00")
+    child.set_setting("mon_schedule_end", "19:00")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={
+            "daily_limit_minutes": None,
+            "schedule_start": None,
+            "schedule_end": None,
+        },
+        headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert child.get_setting("mon_daily_limit_minutes", "") == ""
+    assert child.get_setting("mon_schedule_start", "") == ""
+    assert child.get_setting("mon_schedule_end", "") == ""
+    day = client.get("/api/v1/admin/profiles/default/time/mon", headers=_auth())
+    assert day.status_code == 200, day.text
+    assert day.json()["overrides"] == {}
+    assert day.json()["effective"]["daily_limit_minutes"] == "60"
+    assert day.json()["effective"]["schedule_start"] == "08:00"
+    assert day.json()["effective"]["schedule_end"] == "20:00"
+    all_days = client.get("/api/v1/admin/profiles/default/time", headers=_auth())
+    assert all_days.status_code == 200, all_days.text
+    assert "mon" not in all_days.json()["days"]
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"schedule_start": None, "schedule_end": None}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("schedule_start", "") == ""
+    assert child.get_setting("schedule_end", "") == ""
+    status = client.get("/api/v1/admin/profiles/default/time", headers=_auth())
+    assert status.json()["time"]["schedule"] is None
+
+
+def test_day_schedule_clear_validates_effective_fallback(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("schedule_start", "08:00")
+    child.set_setting("schedule_end", "20:00")
+    child.set_setting("mon_schedule_start", "07:00")
+    child.set_setting("mon_schedule_end", "19:00")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={"schedule_start": None, "schedule_end": "08:00"},
+        headers=_auth(),
+    )
+
+    assert response.status_code == 400, response.text
+    assert child.get_setting("mon_schedule_start") == "07:00"
+    assert child.get_setting("mon_schedule_end") == "19:00"
+
+
+def test_time_zero_and_off_keep_global_and_day_semantics(client, store):
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("mon_daily_limit_minutes", "30")
+    client.app.state.wl_config.daily_limit_minutes = 120
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": 0}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_limit_minutes") == "0"
+    assert child.get_setting("mon_daily_limit_minutes") == "30"
+    status = client.get("/api/v1/admin/profiles/default/time", headers=_auth())
+    assert status.json()["time"]["daily"] is None
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": 60}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time/mon",
+        json={"daily_limit_minutes": 0}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("mon_daily_limit_minutes", "") == ""
+    day = client.get("/api/v1/admin/profiles/default/time/mon", headers=_auth())
+    assert day.json()["overrides"] == {}
+    assert day.json()["effective"]["daily_limit_minutes"] == "60"
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"daily_limit_minutes": "off"}, headers=_auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_limit_minutes") == "0"
+
+
 def test_time_mode_switch_writes_explicit_zero_for_other_mode(client, store):
     child = ChildStore(store, "default")
     # Keep both global modes populated so an empty day override would expose
@@ -791,6 +910,72 @@ def test_bonus_accumulates_for_today_and_validates_input(client, store, monkeypa
     assert client.post(path, json={"minutes": 0}, headers=_auth()).status_code == 400
     assert client.post(path, json={"minutes": 481}, headers=_auth()).status_code == 400
     assert child.get_setting("daily_bonus_minutes") == "45"
+
+
+def test_bonus_endpoint_null_clears_override(client, store, monkeypatch):
+    monkeypatch.setattr(api_admin, "get_today_str", lambda _tz: "2026-12-30")
+    child = ChildStore(store, "default")
+    child.set_setting("daily_bonus_date", "2026-12-30")
+    child.set_setting("daily_bonus_minutes", "30")
+
+    response = client.post(
+        "/api/v1/admin/profiles/default/time/bonus",
+        json={"minutes": None}, headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_bonus_date", "") == ""
+    assert child.get_setting("daily_bonus_minutes", "") == ""
+    assert "daily_bonus_date" not in response.json()["settings"]
+    assert "daily_bonus_minutes" not in response.json()["settings"]
+
+
+def test_time_null_bonus_clears_override(client, store, monkeypatch):
+    monkeypatch.setattr(api_admin, "get_today_str", lambda _tz: "2026-12-30")
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("daily_bonus_date", "2026-12-30")
+    child.set_setting("daily_bonus_minutes", "30")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={"bonus_minutes": None}, headers=_auth(),
+    )
+
+    assert response.status_code == 200, response.text
+    assert child.get_setting("daily_limit_minutes") == "60"
+    assert child.get_setting("daily_bonus_date", "") == ""
+    assert child.get_setting("daily_bonus_minutes", "") == ""
+    assert "daily_bonus_date" not in response.json()["settings"]
+    assert "daily_bonus_minutes" not in response.json()["settings"]
+
+
+def test_time_null_updates_do_not_partially_write_on_validation_error(
+    client, store, monkeypatch
+):
+    monkeypatch.setattr(api_admin, "get_today_str", lambda _tz: "2026-12-30")
+    child = ChildStore(store, "default")
+    child.set_setting("daily_limit_minutes", "60")
+    child.set_setting("schedule_start", "08:00")
+    child.set_setting("schedule_end", "20:00")
+    child.set_setting("daily_bonus_date", "2026-12-30")
+    child.set_setting("daily_bonus_minutes", "not-a-number")
+
+    response = client.request(
+        "PUT", "/api/v1/admin/profiles/default/time",
+        json={
+            "daily_limit_minutes": None,
+            "schedule_start": None,
+            "bonus_minutes": 10,
+        },
+        headers=_auth(),
+    )
+
+    assert response.status_code == 400, response.text
+    assert child.get_setting("daily_limit_minutes") == "60"
+    assert child.get_setting("schedule_start") == "08:00"
+    assert child.get_setting("schedule_end") == "20:00"
+    assert child.get_setting("daily_bonus_minutes") == "not-a-number"
 
 
 def test_time_bonus_validation_does_not_partially_write(client, store, monkeypatch):

@@ -573,7 +573,9 @@ def _parse_limit(value, day: str | None) -> tuple[str, int]:
     if isinstance(value, bool):
         raise ValueError("boolean is not a limit")
     if value is None:
-        return ("" if day else "0"), 0
+        # JSON null clears the profile override; off/zero below remain explicit
+        # disabled values globally and fallback-clearing values for a day.
+        return "", 0
     if isinstance(value, str):
         raw = value.strip()
         if not raw or raw.casefold() == "off" or raw == "0":
@@ -624,6 +626,11 @@ def _bonus_update(store: ChildStore, request: Request, amount: int) -> dict:
 def _write_bonus(store: ChildStore, bonus: dict) -> None:
     store.set_setting("daily_bonus_minutes", str(bonus["minutes"]))
     store.set_setting("daily_bonus_date", bonus["date"])
+
+
+def _clear_bonus(store: ChildStore) -> None:
+    store.set_setting("daily_bonus_minutes", "")
+    store.set_setting("daily_bonus_date", "")
 
 
 def _add_bonus(store: ChildStore, request: Request, amount: int) -> dict:
@@ -799,14 +806,25 @@ async def admin_add_bonus(request: Request, profile_id: str, body: BonusBody):
     store, error = _profile_context(request, profile_id)
     if error is not None:
         return error
-    values = [value for value in (body.minutes, body.bonus_minutes) if value is not None]
-    if not values or any(value != values[0] for value in values[1:]):
+    fields = body.model_fields_set.intersection({"minutes", "bonus_minutes"})
+    if not fields:
         return _error("invalid_bonus")
-    try:
-        amount = _validate_bonus_amount(values[0])
-        bonus = _add_bonus(store, request, amount)
-    except (TypeError, ValueError):
-        return _error("invalid_bonus")
+    values = [
+        getattr(body, key) for key in ("minutes", "bonus_minutes") if key in fields
+    ]
+    if all(value is None for value in values):
+        bonus = {"date": get_today_str(_timezone(request)), "minutes": 0}
+        _clear_bonus(store)
+    else:
+        if any(value is None for value in values) or any(
+            value != values[0] for value in values[1:]
+        ):
+            return _error("invalid_bonus")
+        try:
+            amount = _validate_bonus_amount(values[0])
+            bonus = _add_bonus(store, request, amount)
+        except (TypeError, ValueError):
+            return _error("invalid_bonus")
     return {
         "ok": True,
         "profile_id": profile_id,
@@ -934,33 +952,44 @@ async def admin_write_time(
         except ValueError:
             return _error("invalid_time")
     if schedule_updates:
-        start = schedule_updates.get(
-            "schedule_start", _effective_setting(store, selected_day, "schedule_start")
-        )
-        end = schedule_updates.get(
-            "schedule_end", _effective_setting(store, selected_day, "schedule_end")
-        )
+        # Validate the schedule clients will actually read after a day override
+        # is cleared: an empty day value falls back to the global setting.
+        effective_schedule = {
+            key: _effective_setting(store, selected_day, key) for key in schedule_keys
+        }
+        for key, value in schedule_updates.items():
+            effective_schedule[key] = (
+                store.get_setting(key, "") if selected_day and value == "" else value
+            )
+        start = effective_schedule["schedule_start"]
+        end = effective_schedule["schedule_end"]
         if start and end and start == end:
             return _error("schedule_start_equals_end")
 
     bonus_amount = None
     bonus = None
+    bonus_clear = False
     if "bonus_minutes" in fields:
-        try:
-            bonus_amount = _validate_bonus_amount(body.bonus_minutes)
-            # Read and validate the existing bonus before any other write.  A
-            # corrupt legacy value must not turn a combined request into a
-            # partial update or a 500 after the limits were saved.
-            bonus = _bonus_update(store, request, bonus_amount)
-        except (TypeError, ValueError):
-            return _error("invalid_bonus")
-    if not updates and not schedule_updates and bonus_amount is None:
+        if body.bonus_minutes is None:
+            bonus_clear = True
+        else:
+            try:
+                bonus_amount = _validate_bonus_amount(body.bonus_minutes)
+                # Read and validate the existing bonus before any other write.  A
+                # corrupt legacy value must not turn a combined request into a
+                # partial update or a 500 after the limits were saved.
+                bonus = _bonus_update(store, request, bonus_amount)
+            except (TypeError, ValueError):
+                return _error("invalid_bonus")
+    if not updates and not schedule_updates and bonus_amount is None and not bonus_clear:
         return _error("empty_update")
 
     # All validation is complete before the first write.
     for key, value in {**updates, **schedule_updates}.items():
         store.set_setting(_setting_key(selected_day, key), value)
-    if bonus is not None:
+    if bonus_clear:
+        _clear_bonus(store)
+    elif bonus is not None:
         _write_bonus(store, bonus)
     result = {"ok": True, "profile_id": profile_id, "day": selected_day,
               "settings": _settings(store)}
