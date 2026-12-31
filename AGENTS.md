@@ -14,3 +14,17 @@ This repository has a generated `openwiki/` evidence index. It is optional just-
 Use the repository's documented maintenance process to refresh generated pages after source changes. Check its configuration and completed runs before relying on automatic updates. Do not hand-edit generated OpenWiki pages unless explicitly asked; prefer updating source code/docs and letting OpenWiki regenerate.
 
 <!-- OPENWIKI:END -->
+
+## Agent skills
+
+### Issue tracker
+
+GitHub issues and specs for `fcrozat/tubetamer`; always target that repository explicitly with `--repo fcrozat/tubetamer`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: root `GLOSSARY.md` and `docs/adr/`; read relevant files when present. See `docs/agents/domain.md`.
