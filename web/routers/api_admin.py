@@ -6,9 +6,9 @@ Contract (all routes require the dedicated admin bearer credential):
   local-playback state), one safe dictionary per profile, and a global
   ``pending_requests`` list.  Profile dictionaries contain only id,
   display_name, has_pin, stats, pending_requests, channels, devices, safe
-  settings, typed Shorts state and time/schedule status.  Raw profile/device
-  rows are never serialized: in particular PINs, device-token hashes and
-  session secrets cannot leak through this endpoint.
+  settings, avatar fields, typed Shorts/autoload state and time/schedule
+  status.  Raw profile/device rows are never serialized: in particular PINs,
+  device-token hashes and session secrets cannot leak through this endpoint.
 * ``POST /api/v1/admin/profiles/{profile_id}/videos/{video_id}/status`` accepts
   ``{status: approved|denied|pending, category?: edu|fun}``.  ``denied`` covers
   both refusing and revoking an approved video; ``pending`` resets it.
@@ -16,10 +16,13 @@ Contract (all routes require the dedicated admin bearer credential):
   ``{name, status: allowed|blocked, channel_id?, handle?, category?}``.
 * ``DELETE /api/v1/admin/devices/{device_id}`` revokes a device token by its
   public row id.
-* ``POST /api/v1/admin/profiles`` creates a profile; ``PATCH
-  /api/v1/admin/profiles/{profile_id}`` or ``POST .../rename`` updates it.
-  PINs are write-only: ``PUT``/``POST /profiles/{profile_id}/pin`` sets one
-  and ``DELETE`` clears it.
+* ``POST /api/v1/admin/profiles`` creates a profile with optional avatar
+  fields; ``PATCH /api/v1/admin/profiles/{profile_id}`` or ``POST .../rename``
+  updates name, PIN, and/or avatar. ``PUT``/``PATCH``/``POST
+  /profiles/{profile_id}/avatar`` updates only avatar fields. Avatar names are
+  ``avatar_icon``/``avatar_color`` (with ``icon``/``color`` aliases). PINs are
+  write-only: ``PUT``/``POST /profiles/{profile_id}/pin`` sets one and
+  ``DELETE`` clears it.
 * ``GET``, ``POST`` and ``DELETE /api/v1/admin/word-filters`` list, add and
   remove global filters.  ``/api/v1/admin/filters`` is a supported alias for
   every operation, including ``/{word}`` and ``/remove`` removal forms; all
@@ -61,6 +64,8 @@ from utils import DAY_NAMES, get_bonus_minutes, get_today_str, parse_time_input
 from version import __version__
 from web.cache import invalidate_catalog_cache, invalidate_channel_cache
 from web.helpers import (
+    AVATAR_COLORS,
+    AVATAR_ICONS,
     VIDEO_ID_RE,
     autoload_enabled as autoload_enabled_for_profile,
     get_category_time_info,
@@ -255,6 +260,36 @@ def _valid_pin(value) -> bool:
     return value is None or value == "" or (
         isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}", value) is not None
     )
+
+
+def _avatar_updates(body: dict) -> dict:
+    """Validate canonical avatar fields and their web-compatible aliases.
+
+    Missing fields are absent from the result.  Empty strings and null both
+    represent an explicitly cleared value; every other value must be an exact
+    allowlist member.  Alias conflicts are rejected before any write occurs.
+    """
+    updates = {}
+    fields = (
+        ("avatar_icon", "icon", AVATAR_ICONS, "invalid_avatar_icon"),
+        ("avatar_color", "color", AVATAR_COLORS, "invalid_avatar_color"),
+    )
+    for canonical, alias, allowed, error in fields:
+        keys = [key for key in (canonical, alias) if key in body]
+        if not keys:
+            continue
+        values = []
+        for key in keys:
+            value = body[key]
+            if value is None or value == "":
+                value = ""
+            elif not isinstance(value, str) or value not in allowed:
+                raise ValueError(error)
+            values.append(value)
+        if any(value != values[0] for value in values[1:]):
+            raise ValueError(error)
+        updates[canonical] = values[0]
+    return updates
 
 
 def _profile_id_from_name(name: str) -> str:
@@ -465,6 +500,10 @@ async def admin_create_profile(request: Request):
         # Do not include the supplied value in this response.
         return _error("invalid_pin")
     pin = pin or ""
+    try:
+        avatar = _avatar_updates(body)
+    except ValueError as exc:
+        return _error(str(exc))
 
     requested_id = body.get("profile_id", body.get("id"))
     if requested_id is None:
@@ -483,7 +522,13 @@ async def admin_create_profile(request: Request):
         for p in video_store.get_profiles()
     ):
         return _error("profile_name_exists", 409)
-    if not video_store.create_profile(profile_id, name, pin=pin):
+    if not video_store.create_profile(
+        profile_id,
+        name,
+        pin=pin,
+        icon=avatar.get("avatar_icon", ""),
+        color=avatar.get("avatar_color", ""),
+    ):
         return _error("profile_exists", 409)
     # The first profile can migrate legacy ``default`` rows.  Invalidate all
     # caches so no old profile/catalog representation survives that migration.
@@ -494,7 +539,7 @@ async def admin_create_profile(request: Request):
 @router.patch("/profiles/{profile_id}")
 @router.post("/profiles/{profile_id}/rename")
 async def admin_update_profile(request: Request, profile_id: str):
-    """Rename a profile and optionally set/clear its PIN, write-only."""
+    """Update profile name, write-only PIN, and/or avatar fields."""
     if not _admin_authorized(request):
         return _unauthorized()
     store, error = _profile_context(request, profile_id)
@@ -506,7 +551,10 @@ async def admin_update_profile(request: Request, profile_id: str):
 
     has_name = "display_name" in body or "name" in body
     has_pin = "pin" in body
-    if not has_name and not has_pin:
+    has_avatar = any(
+        key in body for key in ("avatar_icon", "avatar_color", "icon", "color")
+    )
+    if not has_name and not has_pin and not has_avatar:
         return _error("invalid_profile")
     raw_name = body.get("display_name", body.get("name"))
     if "display_name" in body and "name" in body and body["display_name"] != body["name"]:
@@ -517,6 +565,10 @@ async def admin_update_profile(request: Request, profile_id: str):
     new_pin = body.get("pin") if has_pin else None
     if has_pin and not _valid_pin(new_pin):
         return _error("invalid_pin")
+    try:
+        avatar = _avatar_updates(body)
+    except ValueError as exc:
+        return _error(str(exc))
 
     video_store = request.app.state.video_store
     if name is not None and any(
@@ -531,7 +583,42 @@ async def admin_update_profile(request: Request, profile_id: str):
         # VideoStore.update_profile revokes all live device tokens whenever a
         # PIN is supplied, including clearing it.  Never return the value.
         changes["pin"] = new_pin or ""
-    if not video_store.update_profile(profile_id, **changes):
+    if changes and not video_store.update_profile(profile_id, **changes):
+        return _error("profile_not_found", 404)
+    if avatar and not video_store.update_profile_avatar(
+        profile_id,
+        icon=avatar.get("avatar_icon"),
+        color=avatar.get("avatar_color"),
+    ):
+        return _error("profile_not_found", 404)
+    return {"ok": True, "profile": _profile_public(video_store.get_profile(profile_id))}
+
+
+@router.put("/profiles/{profile_id}/avatar")
+@router.patch("/profiles/{profile_id}/avatar")
+@router.post("/profiles/{profile_id}/avatar")
+async def admin_update_avatar(request: Request, profile_id: str):
+    """Update only the supplied avatar fields without touching PIN/devices."""
+    if not _admin_authorized(request):
+        return _unauthorized()
+    _store, error = _profile_context(request, profile_id)
+    if error is not None:
+        return error
+    body = await _json_object(request)
+    if body is None:
+        return _error("invalid_json")
+    try:
+        avatar = _avatar_updates(body)
+    except ValueError as exc:
+        return _error(str(exc))
+    if not avatar:
+        return _error("empty_update")
+    video_store = request.app.state.video_store
+    if not video_store.update_profile_avatar(
+        profile_id,
+        icon=avatar.get("avatar_icon"),
+        color=avatar.get("avatar_color"),
+    ):
         return _error("profile_not_found", 404)
     return {"ok": True, "profile": _profile_public(video_store.get_profile(profile_id))}
 
@@ -697,12 +784,15 @@ async def admin_snapshot(request: Request):
             "id": profile_id,
             "display_name": profile.get("display_name") or "",
             "has_pin": bool(profile.get("pin")),
+            "avatar_icon": profile.get("avatar_icon") or "",
+            "avatar_color": profile.get("avatar_color") or "",
             "stats": _stats(store),
             "pending_requests": pending,
             "channels": _channels(store),
             "devices": _devices(video_store, profile_id),
             "settings": _settings(store),
             "shorts_enabled": shorts_enabled_for_profile(request, store),
+            "autoload_enabled": autoload_enabled_for_profile(request, store),
             "time": _time_status(request, store),
         })
 

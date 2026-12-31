@@ -82,6 +82,51 @@ limits accept minutes or `off`, and day-level `off` clears that day's overrides.
 See `web/routers/api_admin.py` for the exact route and payload contract. The HA
 integration itself remains an MVP and does not yet call every extended route.
 
+#### Profile avatars and typed profile settings
+
+Every admin snapshot profile includes the safe string fields `avatar_icon` and
+`avatar_color`, plus the boolean fields `shorts_enabled` and `autoload_enabled`.
+The two booleans are the effective values for that profile, using the existing
+native fallback behavior. The snapshot does not serialize the global `youtube`
+configuration object or other global file configuration. Profile PINs are never
+returned; only the boolean `has_pin` is exposed.
+
+Avatar fields can be supplied when creating a profile with
+`POST /api/v1/admin/profiles`, and when updating one with
+`PATCH /api/v1/admin/profiles/{profile_id}` or
+`POST /api/v1/admin/profiles/{profile_id}/rename`. The canonical JSON names are
+`avatar_icon` and `avatar_color`; the web-compatible aliases `icon` and `color`
+are also accepted. A dedicated partial-update route is available as `PUT`,
+`PATCH`, or `POST /api/v1/admin/profiles/{profile_id}/avatar`. Its successful
+response has the same safe profile envelope as profile create/update:
+`{"ok": true, "profile": {...}}`.
+
+Avatar values are validated by exact, case-sensitive membership in
+`AVATAR_ICONS` and `AVATAR_COLORS` from `web/helpers.py`. The field semantics
+are identical for canonical names and aliases:
+
+| Input | Create | Update |
+| --- | --- | --- |
+| Field omitted | Stored as no avatar; the public representation is `""`. | Leave that field unchanged. |
+| `""` | Store no avatar; the public representation is `""`. | Clear that field. |
+| `null` | Store no avatar; the public representation is `""`. | Clear that field. |
+| Any other value | Must be an allowed icon/color string. | Must be an allowed icon/color string. |
+
+If both a canonical name and its alias are present, they must resolve to the
+same value after applying these empty/null rules. Invalid values, wrong JSON
+types, or conflicting aliases return `400` with `invalid_avatar_icon` or
+`invalid_avatar_color`; validation happens before any write. The dedicated
+avatar route rejects a body with no recognized avatar field as `empty_update`.
+All of these routes require the dedicated admin bearer credential.
+
+Avatar-only updates use the profile avatar store operation and do not change the
+PIN or revoke device tokens. Existing PIN routes retain their separate
+write-only and device-revocation behavior. Limits, schedules, day overrides,
+and bonuses continue to use the existing `/profiles/{profile_id}/time` routes;
+`shorts_enabled` and `autoload_enabled` continue to use the existing
+`/profiles/{profile_id}/settings` routes. In settings writes, omission leaves a
+value unchanged and `null` clears that profile's override.
+
 Approved-video reads use `GET /api/v1/admin/profiles/{profile_id}/videos/approved`.
 `GET /api/v1/admin/profiles/{profile_id}/approved-videos` is a supported alias
 with the same `q`, `limit`, and `offset` parameters and response contract.
