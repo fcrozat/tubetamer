@@ -1157,13 +1157,40 @@ class VideoStore:
             self.conn.commit()
             return True
 
-    def remove_channel(self, name_or_handle: str, profile_id: str = "default") -> bool:
-        """Remove a channel from a profile's list."""
+    def remove_channel(self, name_or_handle: str, profile_id: str = "default",
+                       channel_id: Optional[str] = None) -> bool:
+        """Remove exactly one channel from a profile's list.
+
+        ``channel_id=None`` preserves the legacy name/handle lookup and also
+        accepts a unique channel ID.  An empty string selects the named row
+        without a YouTube ID; a non-empty ID selects by that stable identity.
+        Ambiguous lookups are refused.
+        """
         with self._lock:
+            if channel_id is None:
+                cursor = self.conn.execute(
+                    "SELECT id FROM channels WHERE "
+                    "(channel_name = ? COLLATE NOCASE OR handle = ? COLLATE NOCASE "
+                    "OR channel_id = ?) AND profile_id = ?",
+                    (name_or_handle, name_or_handle, name_or_handle, profile_id),
+                )
+            elif channel_id:
+                cursor = self.conn.execute(
+                    "SELECT id FROM channels WHERE channel_id = ? AND profile_id = ?",
+                    (channel_id, profile_id),
+                )
+            else:
+                cursor = self.conn.execute(
+                    "SELECT id FROM channels WHERE channel_name = ? COLLATE NOCASE "
+                    "AND profile_id = ?",
+                    (name_or_handle, profile_id),
+                )
+            rows = cursor.fetchall()
+            if len(rows) != 1:
+                return False
             cursor = self.conn.execute(
-                "DELETE FROM channels WHERE "
-                "(channel_name = ? COLLATE NOCASE OR handle = ? COLLATE NOCASE) AND profile_id = ?",
-                (name_or_handle, name_or_handle, profile_id),
+                "DELETE FROM channels WHERE id = ? AND profile_id = ?",
+                (rows[0][0], profile_id),
             )
             self.conn.commit()
             return cursor.rowcount > 0

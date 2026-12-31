@@ -132,8 +132,10 @@ class ChildStore:
     def add_channel(self, name, status, **kw):
         return self._store.add_channel(name, status, profile_id=self.profile_id, **kw)
 
-    def remove_channel(self, name_or_handle):
-        return self._store.remove_channel(name_or_handle, profile_id=self.profile_id)
+    def remove_channel(self, name_or_handle, channel_id=None):
+        return self._store.remove_channel(
+            name_or_handle, profile_id=self.profile_id, channel_id=channel_id
+        )
 
     def delete_channel_videos(self, channel_name, channel_id=""):
         return self._store.delete_channel_videos(channel_name, channel_id, profile_id=self.profile_id)
