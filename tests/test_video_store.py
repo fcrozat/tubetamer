@@ -108,6 +108,32 @@ class TestVideoStoreVideoCRUD:
         assert len(results) == 1
         assert results[0]["title"] == "Dinosaur Adventures"
 
+    def test_approved_pages_use_shared_stable_order(self, video_store):
+        video_ids = ["stable12345", "stable23456", "stable34567"]
+        for video_id in video_ids:
+            video_store.add_video(video_id, "Stable match", "Stable Channel")
+            video_store.update_status(video_id, "approved")
+        video_store.conn.execute(
+            "UPDATE videos SET requested_at = ? WHERE profile_id = ?",
+            ("2026-01-01 00:00:00", "default"),
+        )
+        video_store.conn.commit()
+
+        expected = list(reversed(video_ids))
+        assert [row["video_id"] for row in video_store.get_approved()] == expected
+
+        first_page, total = video_store.get_approved_page(page_size=2)
+        second_page, second_total = video_store.get_approved_page(page_size=2, offset=2)
+        assert total == second_total == 3
+        assert [row["video_id"] for row in first_page] == expected[:2]
+        assert [row["video_id"] for row in second_page] == expected[2:]
+
+        search_page, search_total = video_store.search_approved_page(
+            "stable", limit=2, offset=1
+        )
+        assert search_total == 3
+        assert [row["video_id"] for row in search_page] == expected[1:3]
+
     def test_get_denied_video_ids(self, video_store):
         video_store.add_video("deny1234567", "Denied", "Ch")
         video_store.update_status("deny1234567", "denied")

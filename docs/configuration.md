@@ -82,6 +82,10 @@ limits accept minutes or `off`, and day-level `off` clears that day's overrides.
 See `web/routers/api_admin.py` for the exact route and payload contract. The HA
 integration itself remains an MVP and does not yet call every extended route.
 
+Approved-video reads use `GET /api/v1/admin/profiles/{profile_id}/videos/approved`.
+`GET /api/v1/admin/profiles/{profile_id}/approved-videos` is a supported alias
+with the same `q`, `limit`, and `offset` parameters and response contract.
+
 ### Android TV app
 
 The TV app needs no extra setting, but it only plays videos the server has downloaded: turn on `local_playback.enabled`, otherwise the TV shows "Local playback is off on the server". Each TV signs in with the child's profile and PIN and gets its own token; list or revoke TVs with `/devices` in Telegram. To install the app from the server, put the APK at `web.tv_apk` (default `db/tubetamer.apk`); it is then downloadable at `/app/tubetamer.apk`. See [Android TV app](android-tv.md).
