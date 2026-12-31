@@ -841,7 +841,7 @@ class VideoStore:
                 WHERE status = 'approved'
                   AND last_viewed_at IS NOT NULL
                   AND profile_id = ?
-                ORDER BY last_viewed_at DESC, requested_at DESC
+                ORDER BY last_viewed_at DESC, requested_at DESC, id DESC
                 LIMIT ? OFFSET ?
                 """,
                 (profile_id, limit, offset),
@@ -887,19 +887,35 @@ class VideoStore:
             )
             self.conn.commit()
 
+    def get_recent_searches_page(self, days: int = 7, limit: int = 50,
+                                 offset: int = 0, profile_id: str = "default"
+                                 ) -> tuple[list[dict], int]:
+        """Get a stable page of recent searches and its total."""
+        cutoff = f"-{days} days"
+        with self._lock:
+            total = self.conn.execute(
+                """SELECT COUNT(*) FROM search_log
+                   WHERE searched_at >= datetime('now', ?) AND profile_id = ?""",
+                (cutoff, profile_id),
+            ).fetchone()[0]
+            cursor = self.conn.execute(
+                """SELECT query, result_count, searched_at, profile_id
+                   FROM search_log
+                   WHERE searched_at >= datetime('now', ?) AND profile_id = ?
+                   ORDER BY searched_at DESC, id DESC
+                   LIMIT ? OFFSET ?""",
+                (cutoff, profile_id, limit, max(0, offset)),
+            )
+            return [dict(row) for row in cursor.fetchall()], total
+
     def get_recent_searches(self, days: int = 7, limit: int = 50,
                             profile_id: str = "default") -> list[dict]:
         """Get recent searches for a profile."""
-        with self._lock:
-            cursor = self.conn.execute(
-                """SELECT query, result_count, searched_at
-                   FROM search_log
-                   WHERE searched_at >= datetime('now', ?) AND profile_id = ?
-                   ORDER BY searched_at DESC
-                   LIMIT ?""",
-                (f"-{days} days", profile_id, limit),
-            )
-            return [dict(row) for row in cursor.fetchall()]
+        rows, _total = self.get_recent_searches_page(
+            days=days, limit=limit, profile_id=profile_id
+        )
+        fields = ("query", "result_count", "searched_at")
+        return [{key: row.get(key) for key in fields} for row in rows]
 
     # --- Word filters (global — not per-profile) ---
 
@@ -1395,19 +1411,34 @@ class VideoStore:
 
     # --- Activity report ---
 
+    def get_recent_activity_page(self, days: int = 7, limit: int = 50,
+                                 offset: int = 0, profile_id: str = "default"
+                                 ) -> tuple[list[dict], int]:
+        """Get a stable page of recent video requests and its total."""
+        cutoff = f"-{days} days"
+        with self._lock:
+            total = self.conn.execute(
+                """SELECT COUNT(*) FROM videos
+                   WHERE requested_at >= datetime('now', ?) AND profile_id = ?""",
+                (cutoff, profile_id),
+            ).fetchone()[0]
+            cursor = self.conn.execute(
+                """SELECT * FROM videos
+                   WHERE requested_at >= datetime('now', ?) AND profile_id = ?
+                   ORDER BY requested_at DESC, id DESC
+                   LIMIT ? OFFSET ?""",
+                (cutoff, profile_id, limit, max(0, offset)),
+            )
+            return [dict(row) for row in cursor.fetchall()], total
+
     def get_recent_activity(self, days: int = 7, limit: int = 50,
                             profile_id: str = "default") -> list[dict]:
         """Get recent video requests for a profile."""
-        with self._lock:
-            cursor = self.conn.execute(
-                """SELECT video_id, title, channel_name, status, requested_at, view_count
-                   FROM videos
-                   WHERE requested_at >= datetime('now', ?) AND profile_id = ?
-                   ORDER BY requested_at DESC
-                   LIMIT ?""",
-                (f"-{days} days", profile_id, limit),
-            )
-            return [dict(row) for row in cursor.fetchall()]
+        rows, _total = self.get_recent_activity_page(
+            days=days, limit=limit, profile_id=profile_id
+        )
+        fields = ("video_id", "title", "channel_name", "status", "requested_at", "view_count")
+        return [{key: row.get(key) for key in fields} for row in rows]
 
     # --- Stats ---
 
