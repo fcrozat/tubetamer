@@ -202,6 +202,19 @@ class TestVideoStoreProfiles:
         assert video_store.get_setting("kidXone:daily_limit_minutes", "") == "60"
         assert video_store.get_setting("limit_notified:kidXone:edu", "") == "2026-01-02"
 
+    def test_delete_profile_with_notification_namespace_preserves_other_settings(self, video_store):
+        video_store.create_profile("limit_notified", "Target")
+        video_store.create_profile("other", "Other")
+        video_store.set_setting("limit_notified:daily_limit_minutes", "30")
+        video_store.set_setting("limit_notified:limit_notified:edu", "2026-01-01")
+        video_store.set_setting("limit_notified:other:edu", "2026-01-02")
+
+        assert video_store.delete_profile("limit_notified") is True
+
+        assert video_store.get_setting("limit_notified:daily_limit_minutes", "") == ""
+        assert video_store.get_setting("limit_notified:limit_notified:edu", "") == ""
+        assert video_store.get_setting("limit_notified:other:edu", "") == "2026-01-02"
+
     def test_video_isolation_between_profiles(self, video_store):
         video_store.create_profile("p1", "Profile 1")
         video_store.create_profile("p2", "Profile 2")
